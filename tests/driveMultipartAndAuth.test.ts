@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   AuthCircuitOpenError,
+  GOOGLE_DRIVE_SCOPE,
   GoogleAuthManager,
   exportEncryptedSetupBundle,
   importEncryptedSetupBundle,
@@ -416,5 +417,73 @@ describe('Google Drive multipart/related, resumable uploads, OAuth & Setup Bundl
     const drive = new GoogleDriveClient({ auth, httpRequest: mockHttp });
     const found = await drive.findFolderByName('Projects', 'root-1');
     expect(found?.id).toBe('existing-folder-42');
+  });
+
+  it('requests full drive scope so files created directly in Google Drive are visible, and scopes listAllItems(rootFolderId) via BFS', async () => {
+    expect(GOOGLE_DRIVE_SCOPE).toBe('https://www.googleapis.com/auth/drive');
+
+    const seenQueries: string[] = [];
+    const mockHttp: HttpRequestFn = async (params) => {
+      const parsed = new URL(params.url);
+      const q = parsed.searchParams.get('q') ?? '';
+      seenQueries.push(q);
+
+      if (q.includes("'vault-root' in parents")) {
+        return makeJsonResponse(200, {
+          files: [
+            {
+              id: 'sub-1',
+              name: 'Notes',
+              mimeType: 'application/vnd.google-apps.folder',
+              parents: ['vault-root'],
+              trashed: false,
+            },
+            {
+              id: 'root-md',
+              name: 'FromDrive.md',
+              mimeType: 'text/markdown',
+              parents: ['vault-root'],
+              trashed: false,
+            },
+          ],
+        });
+      }
+
+      if (q.includes("'sub-1' in parents")) {
+        return makeJsonResponse(200, {
+          files: [
+            {
+              id: 'nested-md',
+              name: 'Nested.md',
+              mimeType: 'text/markdown',
+              parents: ['sub-1'],
+              trashed: false,
+            },
+          ],
+        });
+      }
+
+      throw new Error(`Unexpected Drive query: ${q}`);
+    };
+
+    const auth = new GoogleAuthManager({
+      tokens: {
+        clientId: 'cid',
+        clientSecret: 'csec',
+        refreshToken: 'rtok',
+        accessToken: 'valid-token',
+        tokenExpiresAt: Date.now() + 3_600_000,
+      },
+      httpRequest: mockHttp,
+      isDesktop: false,
+    });
+
+    const drive = new GoogleDriveClient({ auth, httpRequest: mockHttp });
+    const items = await drive.listAllItems('vault-root');
+
+    expect(items.map((i) => i.id).sort()).toEqual(['nested-md', 'root-md', 'sub-1']);
+    expect(seenQueries.length).toBe(2);
+    expect(seenQueries[0]).toBe("('vault-root' in parents) and trashed = false");
+    expect(seenQueries[1]).toBe("('sub-1' in parents) and trashed = false");
   });
 });

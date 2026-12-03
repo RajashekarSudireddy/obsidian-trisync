@@ -258,6 +258,8 @@ export class TriSyncSettingTab extends PluginSettingTab {
                 await this.plugin.syncEngine.resetForNewVaultRoot(
                   payload.vaultRootFolderId
                 );
+              } else {
+                await this.plugin.syncEngine.resetChangeCursor();
               }
               await this.plugin.saveSettings();
               await this.plugin.reinitializeServices();
@@ -267,7 +269,7 @@ export class TriSyncSettingTab extends PluginSettingTab {
       );
 
     // --- Google Drive OAuth ---
-    containerEl.createEl('h3', { text: 'Google Drive API v3 (drive.file)' });
+    containerEl.createEl('h3', { text: 'Google Drive API v3 (drive)' });
 
     new Setting(containerEl)
       .setName('Google OAuth Client ID')

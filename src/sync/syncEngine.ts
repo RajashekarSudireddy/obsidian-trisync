@@ -114,6 +114,32 @@ function isValidJsonString(text: string): boolean {
   }
 }
 
+const GOOGLE_APPS_MIME_PREFIX = 'application/vnd.google-apps.';
+
+function isGoogleWorkspaceAppFile(mimeType?: string): boolean {
+  return Boolean(
+    mimeType &&
+      mimeType.startsWith(GOOGLE_APPS_MIME_PREFIX) &&
+      mimeType !== DRIVE_FOLDER_MIME
+  );
+}
+
+function isInaccessibleParentError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { status?: number; message?: string };
+  if (e.status === 404) return true;
+  if (e.status !== 403) return false;
+  const msg = (e.message ?? '').toLowerCase();
+  if (
+    msg.includes('ratelimit') ||
+    msg.includes('rate limit') ||
+    msg.includes('quota')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export class SyncEngine {
   private settings: TriSyncSettings;
   private readonly vault: IVaultAdapter;
@@ -202,6 +228,19 @@ export class SyncEngine {
     this.index = createEmptySyncIndex(trimmed || null);
     this.echoSuppressor.clear();
     await this.vault.saveIndex(this.index);
+  }
+
+  /**
+   * Clears only `startPageToken` while preserving tracked files and base snapshots,
+   * so the next sync runs a full reconcile (e.g. after re-authenticating with full `drive`
+   * scope to pull files created directly in Google Drive before the cursor advanced).
+   */
+  async resetChangeCursor(): Promise<void> {
+    await this.ensureInitialized();
+    if (this.index.startPageToken !== null) {
+      this.index.startPageToken = null;
+      await this.vault.saveIndex(this.index);
+    }
   }
 
   updateSettings(settings: TriSyncSettings): void {
@@ -1586,7 +1625,16 @@ export class SyncEngine {
       const getFolderNode = async (id: string): Promise<DriveFileMetadata | null> => {
         if (folderMetaById.has(id)) return folderMetaById.get(id)!;
         if (fetchedMissingMeta.has(id)) return fetchedMissingMeta.get(id)!;
-        const meta = await this.drive.getFileMetadata(id);
+        let meta: DriveFileMetadata | null = null;
+        try {
+          meta = await this.drive.getFileMetadata(id);
+        } catch (err) {
+          if (isInaccessibleParentError(err)) {
+            fetchedMissingMeta.set(id, null);
+            return null;
+          }
+          throw err;
+        }
         fetchedMissingMeta.set(id, meta);
         if (meta && !meta.trashed && meta.mimeType === DRIVE_FOLDER_MIME) {
           folderMetaById.set(meta.id, meta);
@@ -1622,6 +1670,7 @@ export class SyncEngine {
 
       // ================= PASS 1: FOLDERS =================
       const liveFoldersByPath = new Map<string, DriveFileMetadata[]>();
+      const newlyDiscoveredFolderPaths = new Set<string>();
 
       for (const ch of folderChanges) {
         if (ch.fileId === rootId) continue;
@@ -1667,6 +1716,7 @@ export class SyncEngine {
           });
         } else if (!oldPath) {
           // New folder (or potential duplicate folder!)
+          newlyDiscoveredFolderPaths.add(newPath);
           const existingIdAtPath = this.index.folderMap[newPath];
           if (existingIdAtPath && existingIdAtPath !== ch.file.id) {
             const existingMeta =
@@ -1704,6 +1754,58 @@ export class SyncEngine {
         if (!(await this.vault.exists(folderPath))) {
           this.echoSuppressor.recordFolderCreate(folderPath);
           await this.vault.ensureFolder(folderPath);
+        }
+      }
+
+      // If an existing folder with files inside was moved into the vault root in Google Drive,
+      // changes.list only reports the folder itself (not its children). Scan newly discovered
+      // folders once (shallowest-first) so pre-existing children are pulled immediately.
+      if (newlyDiscoveredFolderPaths.size > 0) {
+        const scannedFolderIds = new Set<string>();
+        const orderedNewPaths = Array.from(newlyDiscoveredFolderPaths).sort(
+          (a, b) => a.split('/').length - b.split('/').length
+        );
+        for (const folderPath of orderedNewPaths) {
+          const folderId = this.index.folderMap[folderPath];
+          if (!folderId || scannedFolderIds.has(folderId)) continue;
+          scannedFolderIds.add(folderId);
+
+          const subtree = await this.drive.listAllItems(folderId);
+          const subtreeFolders: DriveFileMetadata[] = [];
+          const subtreeFiles: DriveFileMetadata[] = [];
+          for (const item of subtree) {
+            if (item.trashed) continue;
+            if (item.mimeType === DRIVE_FOLDER_MIME) {
+              scannedFolderIds.add(item.id);
+              folderMetaById.set(item.id, item);
+              subtreeFolders.push(item);
+            } else {
+              subtreeFiles.push(item);
+            }
+          }
+
+          for (const subFolder of subtreeFolders) {
+            const subPath = await resolvePathUnderRoot(subFolder);
+            if (!subPath || this.ignoreMatcher.isIgnored(subPath)) continue;
+            if (!this.index.folderMap[subPath]) {
+              this.index.folderMap[subPath] = subFolder.id;
+            }
+            if (!(await this.vault.exists(subPath))) {
+              this.echoSuppressor.recordFolderCreate(subPath);
+              await this.vault.ensureFolder(subPath);
+            }
+          }
+
+          for (const subFile of subtreeFiles) {
+            if (latestByFileId.has(subFile.id)) continue;
+            const syntheticChange: DriveChange = {
+              fileId: subFile.id,
+              removed: false,
+              file: subFile,
+            };
+            latestByFileId.set(subFile.id, syntheticChange);
+            fileChanges.push(syntheticChange);
+          }
         }
       }
 
@@ -1755,6 +1857,16 @@ export class SyncEngine {
               await this.handleRemoteDeleteLocked(oldPath, ch.fileId, false);
             });
           }
+          continue;
+        }
+
+        if (isGoogleWorkspaceAppFile(ch.file.mimeType)) {
+          this.log(
+            'warn',
+            'skip-google-doc',
+            `Skipped Google Workspace file (${ch.file.mimeType}); only downloadable files such as .md can be synced`,
+            resolvedPath
+          );
           continue;
         }
 
@@ -1830,6 +1942,7 @@ export class SyncEngine {
       await this.vault.saveIndex(this.index);
     } catch (err) {
       opErr = err;
+      this.log('error', 'delta-sync', `Delta sync failed: ${String(err)}`);
       throw err;
     } finally {
       this.endSyncOp(opErr);
@@ -1981,8 +2094,9 @@ export class SyncEngine {
 
     if (losers.length === 0) return winner;
 
-    // Fetch all live items once to re-parent any children currently inside loser folders
-    const allItems = await this.drive.listAllItems();
+    // Fetch vault items to re-parent any children currently inside loser folders
+    const rootId = await this.ensureRootFolder();
+    const allItems = await this.drive.listAllItems(rootId);
     const loserIds = new Set(losers.map((l) => l.id));
 
     for (const item of allItems) {
@@ -2146,8 +2260,8 @@ export class SyncEngine {
         // Capture Drive change cursor BEFORE inventory so concurrent remote edits during reconcile are never missed!
         const tokenBefore = await this.drive.getStartPageToken();
 
-        // Single paginated query fetching all non-trashed items (P1 #5)
-        const allRemoteItems = await this.drive.listAllItems();
+        // Scoped BFS query fetching all non-trashed items strictly under vaultRootFolderId
+        const allRemoteItems = await this.drive.listAllItems(rootId);
 
         // Partition folders vs files and build ancestor map in memory
         const folderById = new Map<string, DriveFileMetadata>();
@@ -2241,6 +2355,15 @@ export class SyncEngine {
         for (const file of remoteFilesRaw) {
           const rel = resolveItemPath(file);
           if (!rel || this.ignoreMatcher.isIgnored(rel)) continue;
+          if (isGoogleWorkspaceAppFile(file.mimeType)) {
+            this.log(
+              'warn',
+              'skip-google-doc',
+              `Skipped Google Workspace file (${file.mimeType}); only downloadable files such as .md can be synced`,
+              rel
+            );
+            continue;
+          }
           const arr = remoteFilesByPath.get(rel) ?? [];
           arr.push(file);
           remoteFilesByPath.set(rel, arr);
@@ -2477,6 +2600,7 @@ export class SyncEngine {
         );
       } catch (err) {
         opErr = err;
+        this.log('error', 'reconcile', `Full reconcile failed: ${String(err)}`);
         throw err;
       } finally {
         this.endSyncOp(opErr);

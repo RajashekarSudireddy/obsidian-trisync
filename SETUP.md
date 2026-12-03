@@ -1,6 +1,6 @@
 # TriSync (`obsidian-trisync`) Setup Guide
 
-This guide walks you through setting up **Google Drive API v3 (`drive.file`)** and **Firebase Firestore (Spark Free Tier — $0/month, no credit card)** so your Obsidian vault syncs in ~1–2 seconds across **macOS**, **iOS**, and **Android**.
+This guide walks you through setting up **Google Drive API v3 (`drive` scope)** and **Firebase Firestore (Spark Free Tier — $0/month, no credit card)** so your Obsidian vault syncs in ~1–2 seconds across **macOS**, **iOS**, and **Android**.
 
 ---
 
@@ -12,13 +12,13 @@ This guide walks you through setting up **Google Drive API v3 (`drive.file`)** a
 ### 1.1 Configure OAuth Consent Screen (**Production Mode**)
 
 > **CRITICAL — Avoid 7-Day Refresh Token Expiration**
-> OAuth apps left in **Testing** mode automatically expire refresh tokens every **7 days**. Because TriSync only uses the narrow, non-sensitive `drive.file` scope for your personal account, you should publish your OAuth app to **In Production** — you do **not** need Google public verification.
+> OAuth apps left in **Testing** mode automatically expire refresh tokens every **7 days**. For your own personal OAuth app, you can publish it to **In Production** (without submitting for public Google verification) and click **Advanced → Continue** during sign-in so your refresh token stays valid indefinitely.
 
 1. Go to **APIs & Services → OAuth consent screen** (or **Google Auth Platform → Branding / Audience**).
 2. Choose **External** user type.
 3. Fill in an app name (e.g. `TriSync Personal`) and your personal email for support & developer contact.
-4. Add the single scope:
-   - `https://www.googleapis.com/auth/drive.file`
+4. Add the scope:
+   - `https://www.googleapis.com/auth/drive`
 5. Go to **Audience** and click **Publish App** to switch status to **In Production**.
    - During MacBook sign-in, Google will show an *"App isn't verified"* warning screen because it is your private personal OAuth app. Click **Advanced → Go to TriSync Personal (unsafe) → Continue** once. Your refresh token will then stay valid indefinitely across Mac, iPhone, and Android.
 
@@ -30,12 +30,12 @@ This guide walks you through setting up **Google Drive API v3 (`drive.file`)** a
    - **Client ID**
    - **Client Secret** *(required by Google's Desktop OAuth token/refresh endpoints even alongside PKCE)*
 
-### 1.3 Important `drive.file` Visibility Caveat
+### 1.3 Creating or Uploading Files Directly in Google Drive
 
-Because TriSync requests only the least-privilege `drive.file` scope:
-- TriSync can **only** see folders and files created or opened by your `client_id`.
-- **Do not manually create or upload files/folders into `My Drive/ObsidianSync/<VaultName>/` using the Google Drive web UI** — Google Drive's API will hide manually uploaded files from `drive.file` clients. Always add/edit files inside Obsidian on Mac, iPhone, or Android so TriSync owns them.
-- You *can* still freely view, download, or inspect your synced Markdown notes and attachments in Google Drive Web/Mobile at any time.
+Because TriSync requests the `drive` scope (while strictly limiting sync operations to `My Drive/ObsidianSync/<VaultName>/`):
+- Files and folders created or uploaded directly into `My Drive/ObsidianSync/<VaultName>/` via Google Drive Web, Drive Mobile, Drive for Desktop, or other tools **will automatically sync** to your Obsidian vault on the next sync (or immediately when clicking **Sync Now**).
+- Native Google Workspace documents (Google Docs, Sheets, Slides, Forms, Shortcuts) cannot be downloaded as raw Markdown/binary files and are safely skipped without interrupting sync.
+- If you previously signed in with the older `drive.file` scope, add `https://www.googleapis.com/auth/drive` in Google Cloud Console and click **Re-authenticate Google Drive** in Obsidian Settings → TriSync (then re-export the Setup Bundle to mobile devices).
 
 ---
 
@@ -100,7 +100,7 @@ This produces `main.js` alongside `manifest.json` and `styles.css`.
    - Set **Vault Name** (e.g. `MainVault`).
    - Paste Google **Client ID** and **Client Secret**, then click **Sign in with Google**.
      - Your browser opens to Google OAuth (`127.0.0.1:<port>/callback`, auto-closes after 120s).
-     - Click **Advanced → Continue** and approve `drive.file`.
+     - Click **Advanced → Continue** and approve Google Drive (`drive`) access.
    - Paste your **Firebase Web Config JSON**, Firebase **Email**, and **Password**.
    - Click **Run Full Reconcile / Initial Sync**.
      - TriSync creates `My Drive/ObsidianSync/<VaultName>/` and stores its **`vaultRootFolderId`**, uploads your vault, and verifies Firestore signaling.

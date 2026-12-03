@@ -13,7 +13,9 @@ import { generateUuid } from '../utils/concurrency';
  * - PIN-encrypted Setup Bundle includes `vaultRootFolderId` and EXCLUDES `deviceId`.
  */
 
-export const GOOGLE_DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
+/** @deprecated Use GOOGLE_DRIVE_SCOPE (`drive` scope is required to see files created directly in Google Drive). */
+export const GOOGLE_DRIVE_FILE_SCOPE = GOOGLE_DRIVE_SCOPE;
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const SETUP_BUNDLE_PREFIX = 'TRISYNC1:';
@@ -446,7 +448,7 @@ export class GoogleAuthManager {
           authUrl.searchParams.set('client_id', this.tokens.clientId);
           authUrl.searchParams.set('redirect_uri', computedRedirectUri);
           authUrl.searchParams.set('response_type', 'code');
-          authUrl.searchParams.set('scope', GOOGLE_DRIVE_FILE_SCOPE);
+          authUrl.searchParams.set('scope', GOOGLE_DRIVE_SCOPE);
           authUrl.searchParams.set('access_type', 'offline');
           authUrl.searchParams.set('prompt', 'consent');
           authUrl.searchParams.set('code_challenge', challenge);

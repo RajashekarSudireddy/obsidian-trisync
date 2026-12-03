@@ -60,7 +60,7 @@ export interface UpdateFileMetadataParams {
 
 export interface IRemoteDriveClient {
   ensureVaultRootFolder(vaultName: string, existingRootId?: string): Promise<string>;
-  listAllItems(): Promise<DriveFileMetadata[]>;
+  listAllItems(rootFolderId?: string): Promise<DriveFileMetadata[]>;
   getStartPageToken(): Promise<string>;
   listChanges(pageToken: string): Promise<DriveChangesPage>;
   getFileMetadata(fileId: string): Promise<DriveFileMetadata | null>;
@@ -313,10 +313,65 @@ export class GoogleDriveClient implements IRemoteDriveClient {
   }
 
   /**
-   * Single-query paginated initial sync inventory (P1 #5):
-   * Fetches all non-trashed plugin-visible items in ~1–3 requests instead of N per-folder queries.
+   * Paginated vault inventory:
+   * - When `rootFolderId` is provided, performs batched BFS parent traversal scoped strictly
+   *   to the vault subtree so full `drive` scope never scans unrelated Drive files.
+   * - When omitted, falls back to listing all non-trashed Drive items.
    */
-  async listAllItems(): Promise<DriveFileMetadata[]> {
+  async listAllItems(rootFolderId?: string): Promise<DriveFileMetadata[]> {
+    if (!rootFolderId) {
+      return this.listAllItemsUnscoped();
+    }
+
+    const items: DriveFileMetadata[] = [];
+    const seenItemIds = new Set<string>();
+    const visitedFolderIds = new Set<string>([rootFolderId]);
+    const folderQueue: string[] = [rootFolderId];
+    const PARENT_BATCH_SIZE = 25;
+
+    while (folderQueue.length > 0) {
+      const batch = folderQueue.splice(0, PARENT_BATCH_SIZE);
+      const parentClauses = batch
+        .map((id) => `'${escapeDriveQueryLiteral(id)}' in parents`)
+        .join(' or ');
+      const query = `(${parentClauses}) and trashed = false`;
+
+      let pageToken: string | undefined;
+      do {
+        const url = new URL(`${DRIVE_API_BASE}/files`);
+        url.searchParams.set('q', query);
+        url.searchParams.set('pageSize', '1000');
+        url.searchParams.set('spaces', 'drive');
+        url.searchParams.set('fields', LIST_FIELDS);
+        if (pageToken) {
+          url.searchParams.set('pageToken', pageToken);
+        }
+
+        const res = await this.requestWithAuth({ url: url.toString() });
+        const data = parseJsonResponse<{
+          files?: DriveFileMetadata[];
+          nextPageToken?: string;
+        }>(res);
+
+        if (data.files) {
+          for (const file of data.files) {
+            if (seenItemIds.has(file.id)) continue;
+            seenItemIds.add(file.id);
+            items.push(file);
+            if (file.mimeType === DRIVE_FOLDER_MIME && !visitedFolderIds.has(file.id)) {
+              visitedFolderIds.add(file.id);
+              folderQueue.push(file.id);
+            }
+          }
+        }
+        pageToken = data.nextPageToken;
+      } while (pageToken);
+    }
+
+    return items;
+  }
+
+  private async listAllItemsUnscoped(): Promise<DriveFileMetadata[]> {
     const items: DriveFileMetadata[] = [];
     let pageToken: string | undefined;
 

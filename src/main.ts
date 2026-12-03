@@ -372,7 +372,13 @@ export default class TriSyncPlugin extends Plugin {
     this.settings.googleRefreshToken = tokens.refreshToken;
     this.settings.googleTokenExpiresAt = tokens.tokenExpiresAt;
     await this.saveSettings();
+    // Reset Drive change cursor so the next sync performs a full reconcile and picks up
+    // any files created directly in Google Drive prior to (re-)authentication.
+    await this.syncEngine.resetChangeCursor();
     await this.ensureVaultRootFolderForExport().catch(() => {});
+    if (this.settings.autoSyncEnabled) {
+      void this.syncEngine.runDeltaSync().catch(() => {});
+    }
   }
 
   /**

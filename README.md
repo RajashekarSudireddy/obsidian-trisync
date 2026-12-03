@@ -1,6 +1,6 @@
 # TriSync (`obsidian-trisync`)
 
-Fast, tri-directional personal Obsidian vault sync across **macOS**, **iOS**, and **Android**, powered by **Google Drive API v3 (`drive.file` scope)** and **Firebase Firestore (Spark Free Tier)** real-time change signals.
+Fast, tri-directional personal Obsidian vault sync across **macOS**, **iOS**, and **Android**, powered by **Google Drive API v3 (`drive` scope)** and **Firebase Firestore (Spark Free Tier)** real-time change signals.
 
 ## Features
 
@@ -21,7 +21,7 @@ Fast, tri-directional personal Obsidian vault sync across **macOS**, **iOS**, an
 
 ## Configuration
 
-Follow [SETUP.md](./SETUP.md) for the one-time Google Drive OAuth (`drive.file`, Production mode) and Firebase Firestore Spark setup, then use **Export / Import Setup Bundle** to onboard iPhone and Android in under a minute.
+Follow [SETUP.md](./SETUP.md) for the one-time Google Drive OAuth (`drive`, Production mode) and Firebase Firestore Spark setup, then use **Export / Import Setup Bundle** to onboard iPhone and Android in under a minute.
 
 ## Development
 

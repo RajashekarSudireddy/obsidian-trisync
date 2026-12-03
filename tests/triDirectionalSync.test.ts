@@ -164,9 +164,71 @@ class MockGoogleDriveServer {
     return this.createRootFolder(vaultName);
   }
 
-  _listAll(): DriveFileMetadata[] {
+  _listAll(rootFolderId?: string): DriveFileMetadata[] {
     this.stats.listAll++;
-    return this.listLiveItems();
+    const live = this.listLiveItems();
+    if (!rootFolderId) return live;
+
+    // Mirror GoogleDriveClient's BFS parent traversal scoped to rootFolderId
+    const byParent = new Map<string, DriveFileMetadata[]>();
+    for (const item of live) {
+      for (const p of item.parents ?? []) {
+        const arr = byParent.get(p) ?? [];
+        arr.push(item);
+        byParent.set(p, arr);
+      }
+    }
+
+    const out: DriveFileMetadata[] = [];
+    const seen = new Set<string>();
+    const visitedFolders = new Set<string>([rootFolderId]);
+    const queue: string[] = [rootFolderId];
+    while (queue.length > 0) {
+      const parentId = queue.shift()!;
+      for (const child of byParent.get(parentId) ?? []) {
+        if (seen.has(child.id)) continue;
+        seen.add(child.id);
+        out.push(child);
+        if (child.mimeType === DRIVE_FOLDER_MIME && !visitedFolders.has(child.id)) {
+          visitedFolders.add(child.id);
+          queue.push(child.id);
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Inserts a native Google Workspace file (e.g. Google Doc) directly into Drive
+   * with no md5Checksum (and non-downloadable via ?alt=media).
+   */
+  createGoogleWorkspaceFile(name: string, parentId: string, mimeType = 'application/vnd.google-apps.document'): DriveFileMetadata {
+    const id = this.allocId('gdoc');
+    const ts = this.nextIsoTime();
+    const meta: DriveFileMetadata = {
+      id,
+      name,
+      mimeType,
+      parents: [parentId],
+      trashed: false,
+      createdTime: ts,
+      modifiedTime: ts,
+    };
+    this.items.set(id, { meta, content: new Uint8Array(0), removed: false });
+    this.recordChange(id, false);
+    return this.cloneMeta(meta);
+  }
+
+  /**
+   * Simulates moving an existing folder (with children inside) into a new parent in Google Drive,
+   * where Drive changes.list emits a change ONLY for the moved folder (not its children).
+   */
+  moveFolderWithoutChildChanges(folderId: string, newParentId: string): void {
+    const item = this.items.get(folderId);
+    if (!item || item.removed) return;
+    item.meta.parents = [newParentId];
+    item.meta.modifiedTime = this.nextIsoTime();
+    this.recordChange(folderId, false);
   }
 
   _getStartPageToken(): string {
@@ -202,6 +264,14 @@ class MockGoogleDriveServer {
     if (!item || item.removed) {
       const err = new Error(`404 Not Found: ${fileId}`) as Error & { status: number };
       err.status = 404;
+      throw err;
+    }
+    if (
+      item.meta.mimeType.startsWith('application/vnd.google-apps.') &&
+      item.meta.mimeType !== DRIVE_FOLDER_MIME
+    ) {
+      const err = new Error(`403 fileNotDownloadable: ${fileId}`) as Error & { status: number };
+      err.status = 403;
       throw err;
     }
     return new Uint8Array(item.content);
@@ -354,9 +424,9 @@ class MockDriveDeviceClient implements IRemoteDriveClient {
     return this.server._ensureVaultRoot(vaultName, existingRootId);
   }
 
-  async listAllItems(): Promise<DriveFileMetadata[]> {
+  async listAllItems(rootFolderId?: string): Promise<DriveFileMetadata[]> {
     this.checkOnline();
-    return this.server._listAll();
+    return this.server._listAll(rootFolderId);
   }
 
   async getStartPageToken(): Promise<string> {
@@ -1731,5 +1801,86 @@ describe('3-Device Chaos & Race Simulator (MacBook + iPhone + Android)', () => {
     expect(maxConcurrentWrites).toBe(1);
     const parsed = JSON.parse(lastWritten) as SyncIndex;
     expect(parsed.lastSeenSignalSeq).toBe(11);
+  });
+
+  it('21. syncs externally created Drive files, moved Drive folders with children, skips Google Docs, and reconciles after resetChangeCursor()', async () => {
+    const { server, rootId, mac, iphone } = await createTriDeviceCluster();
+    const externalDriveClient = server.createClientForDevice('google-drive-web');
+
+    // 1) File created directly in Google Drive vault root (no Firestore signal, no appProperties)
+    await externalDriveClient.createFile({
+      name: 'CreatedInDrive.md',
+      parentId: rootId,
+      mimeType: 'text/markdown',
+      content: enc.encode('# Hello from Google Drive\n'),
+    });
+
+    // 2) Native Google Doc created in the same folder -> must be skipped cleanly, NOT crash sync!
+    server.createGoogleWorkspaceFile('Meeting Notes Doc', rootId);
+
+    // 3) Pre-existing folder outside vault with nested .md files, then moved into vault root
+    // (Drive changes.list only emits a change for the folder itself, not its children!)
+    const externalParent = server.createRootFolder('OutsideDrive');
+    const prePopulated = await externalDriveClient.createFolder('ImportedFolder', externalParent);
+    const nestedSub = await externalDriveClient.createFolder('Deep', prePopulated.id);
+    await externalDriveClient.createFile({
+      name: 'TopChild.md',
+      parentId: prePopulated.id,
+      mimeType: 'text/markdown',
+      content: enc.encode('Top child note\n'),
+    });
+    await externalDriveClient.createFile({
+      name: 'DeepChild.md',
+      parentId: nestedSub.id,
+      mimeType: 'text/markdown',
+      content: enc.encode('Deep child note\n'),
+    });
+
+    // Advance Mac's delta cursor past the outside-vault creation first
+    await mac.engine.runDeltaSync();
+    expect(await mac.vault.readText('CreatedInDrive.md')).toBe('# Hello from Google Drive\n');
+    expect(await mac.vault.exists('Meeting Notes Doc')).toBe(false);
+
+    // Now move ImportedFolder into vault root (only emits folder change!)
+    server.moveFolderWithoutChildChanges(prePopulated.id, rootId);
+    await mac.engine.runDeltaSync();
+
+    expect(await mac.vault.readText('ImportedFolder/TopChild.md')).toBe('Top child note\n');
+    expect(await mac.vault.readText('ImportedFolder/Deep/DeepChild.md')).toBe('Deep child note\n');
+
+    // 4) Simulate upgrading from old drive.file scope where startPageToken already passed
+    // a file created earlier in Drive -> resetChangeCursor() triggers fullReconcile on next delta sync!
+    await iphone.engine.runDeltaSync();
+    expect(await iphone.vault.readText('CreatedInDrive.md')).toBe('# Hello from Google Drive\n');
+    // Suppose a file exists in Drive whose change predates the saved cursor (simulate via cursor reset)
+    await externalDriveClient.createFile({
+      name: 'PreUpgrade.md',
+      parentId: rootId,
+      mimeType: 'text/markdown',
+      content: enc.encode('Created before scope upgrade\n'),
+    });
+    // Jump Mac's token past PreUpgrade.md as if old drive.file scope had skipped it
+    const idxBefore = await mac.vault.loadIndex();
+    idxBefore.startPageToken = server._getStartPageToken();
+    await mac.vault.saveIndex(idxBefore);
+    // Re-init a fresh engine reading that advanced cursor
+    const mac2 = new SyncEngine({
+      settings: { ...mac.settings, vaultRootFolderId: rootId },
+      vault: mac.vault,
+      drive: mac.drive,
+      activeEditorDeferMs: 0,
+    });
+    await mac2.init();
+    await mac2.runDeltaSync();
+    expect(await mac.vault.exists('PreUpgrade.md')).toBe(false);
+
+    // Now re-auth calls resetChangeCursor() -> next runDeltaSync() runs fullReconcile and pulls PreUpgrade.md!
+    await mac2.resetChangeCursor();
+    await mac2.runDeltaSync();
+    expect(await mac.vault.readText('PreUpgrade.md')).toBe('Created before scope upgrade\n');
+    // Existing synced files remain untouched (not duplicated or trashed)
+    expect(await mac.vault.readText('CreatedInDrive.md')).toBe('# Hello from Google Drive\n');
+    expect(mac.vault.getTrashedPaths()).toEqual([]);
+    mac2.dispose();
   });
 });
