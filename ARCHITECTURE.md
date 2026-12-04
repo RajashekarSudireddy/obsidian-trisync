@@ -11,7 +11,7 @@ Implemented system specification for **TriSync (`obsidian-trisync`)**, an Obsidi
   2. Detects OS case-insensitivity (`Platform.isMacOS || Platform.isIosApp || Platform.isWin`) and instantiates `ObsidianVaultAdapter`, `GoogleAuthManager`, `GoogleDriveClient`, and `SyncEngine`.
   3. Initializes `SyncEngine` (loads `sync-index.json`, reconciling root-folder switches) and registers Settings tab, ribbon icon, desktop status bar, commands, and lifecycle listeners (`editor-change`, `active-leaf-change`, `visibilitychange`, `online`, `focus`).
   4. Waits for `app.workspace.onLayoutReady` plus a 150 ms tick before setting `vaultReady = true` and attaching vault `create`/`modify`/`delete`/`rename` watchers (preventing startup `create` floods).
-  5. Connects optional `FirestoreSignalBus`, fires `syncEngine.onResume()`, and schedules periodic fallback `runDeltaSync()` every `syncIntervalMinutes` (default `5` min).
+  5. Connects optional `FirestoreSignalBus` (subscribing to both `sync_signals/{vaultId}` pulses and `sync_signals/uid_<uid>__config` encrypted config updates, auto-seeding once on an already-configured desktop when `onCloudConfigMissing` fires), fires `syncEngine.onResume()`, and starts `restartPeriodicSyncTimer()` every `syncIntervalMinutes` (default `5` min, live-reloaded on settings change).
 
 ## High-Level Data & Control Flow
 
@@ -28,9 +28,11 @@ flowchart TD
     Auth -->|"OAuth 2.0 (drive scope)"| GoogleOAuth["Google OAuth Endpoints"]
     Drive -->|"Drive API v3 via requestUrl"| GoogleDrive["Google Drive (ObsidianSync/<VaultName>/)"]
     Engine <-->|"Optional real-time pulse"| Signal["FirestoreSignalBus (src/signal/firestoreSignal.ts)"]
-    Signal <--> Firestore["Firestore (sync_signals/{vaultId})"]
+    ConfigSync["configSync (src/sync/configSync.ts)"] <-->|"TRISYNC_CFG2 (PBKDF2/AES-GCM)"| Signal
+    Signal <--> Firestore["Firestore (sync_signals/{vaultId} & uid_{uid}__config)"]
     UI["TriSyncSettingTab & ActivityModal (src/ui/)"] --> Obsidian
     UI --> Engine
+    UI --> ConfigSync
 ```
 
 Dependency direction is strictly inward toward pure domain modules: `src/main.ts` and `src/ui/` depend on `SyncEngine` and adapters; `SyncEngine` depends only on interfaces (`IVaultAdapter`, `IRemoteDriveClient`, `ISignalBus`) and pure utilities (`merge3`, `ignore`, `echoSuppressor`, `md5`, `concurrency`).
@@ -45,7 +47,7 @@ Dependency direction is strictly inward toward pure domain modules: `src/main.ts
 | Diff/merge, paths & echoes | [`src/sync/merge3.ts`](src/sync/merge3.ts), [`src/sync/ignore.ts`](src/sync/ignore.ts), [`src/sync/echoSuppressor.ts`](src/sync/echoSuppressor.ts), [`src/crypto/md5.ts`](src/crypto/md5.ts) | Myers `O(ND)` 3-way line merge (2 MB cap, `.canvas`/`.json` JSON validation), NFC normalization, glob ignore matching, Android-safe conflict naming, TTL echo suppression, RFC 1321 MD5 |
 | Google Drive transport | [`src/drive/driveClient.ts`](src/drive/driveClient.ts) | Drive v3 API calls with explicit `?fields=...`, manual `multipart/related` framing (`<= 4.5 MB`), 2-step `resumable` 4 MB chunked upload (`> 4.5 MB`), batched parent BFS `listAllItems(rootFolderId)`, `401` single-flight refresh retry + `429`/`5xx` exponential backoff |
 | OAuth & Cloud Config | [`src/auth/googleAuth.ts`](src/auth/googleAuth.ts), [`src/sync/configSync.ts`](src/sync/configSync.ts) | `https://www.googleapis.com/auth/drive` OAuth 2.0 + granted scope detection, single-flight token refresh lock, `400 invalid_grant` circuit breaker, desktop `127.0.0.1:0` PKCE S256 loopback server (120 s timeout, dynamic Node `http` load), WebCrypto PBKDF2-AES-256-GCM Cloud Config sync (`TRISYNC_CFG2:`) |
-| Real-time signaling | [`src/signal/firestoreSignal.ts`](src/signal/firestoreSignal.ts) | Optional Firestore `onSnapshot` listener and `SignalBatcher` (<= 1 write/sec, 10-item rolling ring buffer, HLC `seq` + `pulseId`, `requiresDeltaSync` burst flag) |
+| Real-time signaling & cloud config | [`src/signal/firestoreSignal.ts`](src/signal/firestoreSignal.ts) | Optional Firestore `onSnapshot` signal listener, `SignalBatcher` (<= 1 write/sec, 10-item rolling ring buffer, HLC `seq` + `pulseId`, `pluginVersion`, `requiresDeltaSync`), `fetchAccountEncryptedConfig`, and `sync_signals/uid_<uid>__config` encrypted config channel |
 | Concurrency primitives | [`src/utils/concurrency.ts`](src/utils/concurrency.ts) | `TaskPool(6)`, sorted-key deadlock-free `KeyedMutex`, `withRetry`, flushable `KeyedDebouncer`, UUID generator |
 
 ## Sync & Data Flow Contracts
@@ -71,6 +73,11 @@ Dependency direction is strictly inward toward pure domain modules: `src/main.ts
    - Lists vault items via scoped BFS `drive.listAllItems(rootId)`, deduplicates remote folders/files, syncs local empty folders, skips native Google Workspace files, and evaluates the 3-state existence matrix (`inIndex × inLocal × inRemote`) across all 7 cases using `TaskPool(6)` and `pathMutex`.
    - Emits a single batched Firestore signal (`requiresDeltaSync: batchSignals.length > 10`).
 
+### Cloud Config Sync & Zero-Bundle Onboarding
+- **Brand-new device bootstrap (`signInAndSyncFromCloud` in [`src/main.ts`](src/main.ts)):** Authenticates via `fetchAccountEncryptedConfig` (isolated in-memory Firebase app), reads `sync_signals/uid_<uid>__config`, decrypts `TRISYNC_CFG2:` with `firebasePassword` (PBKDF2-SHA256 210k + AES-256-GCM) before mutating any settings, restores shared fields (`vaultId`, `vaultName`, `vaultRootFolderId`, Google OAuth credentials, ignore patterns, debounce, poll interval) while preserving local `deviceId`/`deviceName`, resets the Drive cursor or index, reconnects `FirestoreSignalBus`, and triggers `runDeltaSync()`.
+- **Automatic multi-device propagation (`publishSharedConfigNow` / `handleIncomingEncryptedConfig`):** Re-authenticating Google Drive or changing shared preferences on one device encrypts and writes a strictly monotonic `version` to `sync_signals/uid_<uid>__config`. Peers ignore self-echoes (`sender === deviceId`) and stale versions (`version <= appliedConfigVersion`), suppress re-publishing via `applyingRemoteConfig`, clear stale access tokens/scopes on OAuth rotation, and live-reload timers/services automatically.
+- **Upgrade auto-seeding (`onCloudConfigMissing`):** When a configured desktop device connects and `uid_<uid>__config` does not yet exist on the server, it seeds the encrypted config once automatically without risking overwriting an existing cloud revision.
+
 ### Conflict & Merge Contract
 - Clean 3-way line merge via [`merge3`](src/sync/merge3.ts) when base exists, files are `<= 2 MB`, Myers edit distance `<= 4000`, hunks do not overlap/touch (or are identical), and `.canvas`/`.json` output passes `JSON.parse()`.
 - On any conflict (overlapping text, missing base, oversized text, invalid JSON merge, binary collision), keeps remote at canonical path (or valid local JSON when remote JSON is invalid) and writes/uploads an Android-safe conflict copy (`<Name> (conflict <SafeDevice> YYYY-MM-DD HHmmss)<ext>`), preventing conflict-of-conflict loops.
@@ -88,19 +95,19 @@ Dependency direction is strictly inward toward pure domain modules: `src/main.ts
 
 | Store | Location | Contents & Compatibility Constraints |
 | --- | --- | --- |
-| Plugin settings | `<Vault>/.obsidian/plugins/obsidian-trisync/data.json` (gitignored, managed by Obsidian `loadData`/`saveData`) | `TriSyncSettings` ([`src/types.ts`](src/types.ts)): `deviceId`, `vaultId`, `vaultName`, `vaultRootFolderId`, OAuth credentials/tokens, Firebase config/auth, ignore patterns, limits |
+| Plugin settings | `<Vault>/.obsidian/plugins/obsidian-trisync/data.json` (gitignored, managed by Obsidian `loadData`/`saveData`) | `TriSyncSettings` ([`src/types.ts`](src/types.ts)): `deviceId`, `vaultId`, `vaultName`, `vaultRootFolderId`, OAuth credentials/tokens/`googleGrantedScope`, `appliedConfigVersion`, `autoSyncConfig`, Firebase config/auth, ignore patterns, `syncIntervalMinutes`, limits |
 | Sync index | `<Vault>/.obsidian/plugins/obsidian-trisync/sync-index.json` | `SyncIndex` (`version: 1`): `startPageToken`, `vaultRootFolderId`, `folderMap`, `files` (`driveId`, `md5`, `prevMd5`, timestamps), `pendingOps`, `dirtyRenames`, `lastSeenSignalSeq`, `lastSeenPulseId`. Written strictly via serialized `saveIndexTail` queue |
 | 3-way merge bases | `<Vault>/.obsidian/plugins/obsidian-trisync/bases/<sanitizedDriveId>.txt` and `.prev.txt` | UTF-8 text snapshots keyed by immutable `driveId` (survives folder/file renames untouched) |
 | Encrypted Cloud Config | Firestore `sync_signals/uid_<uid>__config` (`TRISYNC_CFG2:<base64>`) | Envelope `{ v: 2, alg: 'PBKDF2-AES-256-GCM', iter: 210000, salt, iv, ct }` derived from Firebase password. Includes `vaultId` & `vaultRootFolderId`, **never** includes `deviceId` or `deviceName` |
-| Firestore signal doc | Collection `sync_signals`, document `{vaultId}` | `SignalDocument` (`seq`, `pulseId`, `sender`, `updatedAt`, `requiresDeltaSync`, `entries` capped at 10) |
+| Firestore signal doc | Collection `sync_signals`, document `{vaultId}` | `SignalDocument` (`seq`, `pulseId`, `sender`, `pluginVersion`, `updatedAt`, `requiresDeltaSync`, `entries` capped at 10) |
 | Google Drive layout | `My Drive/ObsidianSync/<VaultName>/` | Normal browsable vault hierarchy; synced files store `appProperties: { parentMd5, writer }` |
 
 ## Build, Packaging & Generated Artifacts
 
-- **Tracked source:** `src/`, `tests/`, `manifest.json`, `styles.css`, `versions.json`, `package.json`, `package-lock.json`, `tsconfig.json`, `esbuild.config.mjs`, `vitest.config.ts`, `.github/workflows/release.yml`, docs.
-- **Gitignored local artifacts:** `main.js` (generated bundle), `node_modules/`, `data.json`, `coverage/`, `.env*`.
-- **Production build:** `npm run build` runs `tsc --noEmit` followed by `node esbuild.config.mjs production` (`platform: 'browser'`, `format: 'cjs'`, `target: 'es2020'`, minified, tree-shaken, zero sourcemaps).
-- **Release pipeline:** Pushing any Git tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) on Node 22 (`npm ci`, `npm run typecheck && npm test`, `npm run build`) and attaches `main.js`, `manifest.json`, and `styles.css` to a GitHub Release (consumed by Obsidian BRAT).
+- **Tracked source:** `src/`, `scripts/`, `tests/`, `docs/`, `manifest.json`, `styles.css`, `versions.json`, `package.json`, `package-lock.json`, `tsconfig.json`, `esbuild.config.mjs`, `vitest.config.ts`, `.env.local.example`, `.github/workflows/release.yml`, root Markdown docs.
+- **Gitignored local artifacts:** `main.js` (generated bundle), `node_modules/`, `data.json`, `coverage/`, `.env` and `.env.*` (except `.env.local.example`).
+- **Production build:** `npm run build` runs `tsc --noEmit` followed by `node esbuild.config.mjs production` (`platform: 'browser'`, `format: 'cjs'`, `target: 'es2020'`, minified, tree-shaken, zero sourcemaps, 100% generic with no baked personal credentials).
+- **Local dev install & release tooling:** `npm run dev:install` ([`scripts/deploy-local.mjs`](scripts/deploy-local.mjs)) builds and installs into `OBSIDIAN_VAULT_PATH`; `npm run release -- patch|minor|major` ([`scripts/release.mjs`](scripts/release.mjs)) verifies clean git state, runs `typecheck`, `test`, and `build`, bumps all 4 version manifests, commits, tags, and pushes. Pushing any Git tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) on Node 22 (`npm ci`, `npm run typecheck && npm test`, `npm run build`) and attaches `main.js`, `manifest.json`, and `styles.css` to a GitHub Release (consumed by Obsidian BRAT).
 
 ## Verification & Unverified Boundaries
 
@@ -113,5 +120,5 @@ Dependency direction is strictly inward toward pure domain modules: `src/main.ts
 
 ### Unverified by Automated Tests (Require Live / Manual Verification)
 - Live Google OAuth 2.0 loopback flow (`127.0.0.1:<port>/callback`) and live Google Drive API v3 endpoints (`requestUrl` behavior inside Electron, iOS WKWebView, and Android WebView).
-- Live Firebase Auth + Firestore WebChannel / long-polling connections and UID-locked Security Rules.
+- Live Firebase Auth + Firestore WebChannel / long-polling connections, UID-locked Security Rules, and live `fetchAccountEncryptedConfig` / `signInAndSyncFromCloud` onboarding across physical devices.
 - Obsidian runtime UI rendering (`TriSyncSettingTab`, `ActivityModal`, status bar), real CM6 `vault.process` cursor preservation, and OS-level iOS/Android background suspension behavior.

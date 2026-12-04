@@ -10,6 +10,8 @@ Run these commands from the repository root (`obsidian-trisync/`) after code cha
 - **Unit & sync simulation tests:** `npm test` (`vitest run`)
 - **Production bundle check:** `npm run build` (`tsc --noEmit && node esbuild.config.mjs production`)
 - **Watch build (local dev):** `npm run dev` (`node esbuild.config.mjs`)
+- **Local vault deploy:** `npm run dev:install` (`node scripts/deploy-local.mjs`, reads `OBSIDIAN_VAULT_PATH` from `.env.local` or CLI arg)
+- **Automated release:** `npm run release -- <patch|minor|major|X.Y.Z> [--dry-run] [--no-push]` (`node scripts/release.mjs`)
 
 `main.js` is a generated, gitignored bundle (listed in [`.gitignore`](.gitignore)) built by [`esbuild.config.mjs`](esbuild.config.mjs) and published by [`.github/workflows/release.yml`](.github/workflows/release.yml) on Git tag push alongside [`manifest.json`](manifest.json) and [`styles.css`](styles.css). Never hand-edit `main.js`.
 
@@ -18,9 +20,9 @@ Run these commands from the repository root (`obsidian-trisync/`) after code cha
 Load deeper docs only when your task crosses their boundary:
 
 - Changing sync reconciliation, delta sync, conflict/merge semantics, OAuth, Firestore signals, or vault persistence: read [ARCHITECTURE.md](ARCHITECTURE.md).
-- Changing Google Cloud OAuth setup, Firebase rules, or Mac-to-mobile onboarding instructions: read [SETUP.md](SETUP.md).
+- Changing Google Cloud OAuth setup, Firebase rules, or multi-device onboarding instructions: read [SETUP.md](SETUP.md).
 - Changing user-facing overview, BRAT installation, or top-level onboarding: read [README.md](README.md).
-- Changing release packaging or version metadata: inspect [`.github/workflows/release.yml`](.github/workflows/release.yml), [`manifest.json`](manifest.json), [`package.json`](package.json), and [`versions.json`](versions.json).
+- Changing release packaging, local deploy tooling, or version metadata: inspect [`.github/workflows/release.yml`](.github/workflows/release.yml), [`scripts/release.mjs`](scripts/release.mjs), [`scripts/deploy-local.mjs`](scripts/deploy-local.mjs), [`manifest.json`](manifest.json), [`package.json`](package.json), and [`versions.json`](versions.json).
 
 ## Source Map
 
@@ -30,7 +32,7 @@ Load deeper docs only when your task crosses their boundary:
 | [`src/types.ts`](src/types.ts) | Shared settings schema, sync index types, Drive/Signal wire contracts, and constants |
 | [`src/auth/googleAuth.ts`](src/auth/googleAuth.ts) | Google OAuth 2.0 (`drive` scope + granted scope tracking), single-flight refresh lock, `invalid_grant` circuit breaker, desktop loopback server, and password-derived Cloud Config crypto (`TRISYNC_CFG2:`) |
 | [`src/drive/driveClient.ts`](src/drive/driveClient.ts) | Google Drive API v3 client over Obsidian `requestUrl`, manual `multipart/related` framing, resumable chunking, and BFS vault-root listing |
-| [`src/signal/firestoreSignal.ts`](src/signal/firestoreSignal.ts) | Optional Firebase Firestore real-time signal bus (`sync_signals/{vaultId}`) and `SignalBatcher` |
+| [`src/signal/firestoreSignal.ts`](src/signal/firestoreSignal.ts) | Optional Firebase Firestore real-time signal bus (`sync_signals/{vaultId}`), UID-scoped cloud config channel (`sync_signals/uid_<uid>__config`), `fetchAccountEncryptedConfig`, peer version tracking, and `SignalBatcher` |
 | [`src/sync/syncEngine.ts`](src/sync/syncEngine.ts) | Core 3-state reconciliation, 2-pass `changes.list` delta sync, optimistic concurrency, conflict resolution, and offline queue |
 | [`src/sync/vaultStore.ts`](src/sync/vaultStore.ts) | `IVaultAdapter` interface and `ObsidianVaultAdapter` (editor-safe writes, NFC/NFD/case lookup, serialized index & base snapshots) |
 | [`src/sync/merge3.ts`](src/sync/merge3.ts) | Pure Myers `O(ND)` 3-way line merge with CRLF preservation, 2 MB cap, and `.canvas`/`.json` validation |
@@ -41,7 +43,9 @@ Load deeper docs only when your task crosses their boundary:
 | [`src/sync/configSync.ts`](src/sync/configSync.ts) | Pure password-encrypted cloud config publish/apply helpers (`sync_signals/uid_<uid>__config`) and peer semver comparison |
 | [`src/ui/settingsTab.ts`](src/ui/settingsTab.ts) | Obsidian Settings tab with Email + Password Cloud Account Sign-In, OAuth scope/version banners, and Drive poll interval controls |
 | [`src/ui/activityModal.ts`](src/ui/activityModal.ts) | Live Sync Activity and clickable Conflicts modal |
-| [`tests/`](tests/) | Vitest unit and 3-device chaos/race test suites (Node environment, zero live network) |
+| [`tests/`](tests/) | Vitest unit, cloud-config sync, and 3-device chaos/race test suites (Node environment, zero live network) |
+| [`scripts/`](scripts/) | Node release automation ([`release.mjs`](scripts/release.mjs)) and local vault install helper ([`deploy-local.mjs`](scripts/deploy-local.mjs)) |
+| [`docs/`](docs/) | Self-contained HTML/SVG system architecture and sync-flow diagrams |
 
 ## Non-Obvious Invariants & Traps
 
@@ -57,7 +61,7 @@ Load deeper docs only when your task crosses their boundary:
 - Always pass an exact-length `ArrayBuffer` slice (`buffer.slice(byteOffset, byteOffset + byteLength)`) to `requestUrl` and `vault.createBinary`/`modifyBinary` so pooled backing buffers never leak trailing bytes.
 - Never overwrite a saved `refreshToken` when Google's token refresh response omits `refresh_token`.
 - Skip non-folder Google Workspace native MIME types (`application/vnd.google-apps.*`) cleanly instead of calling `?alt=media` (which fails with HTTP 403 `fileNotDownloadable`).
-- Reset only `startPageToken` via `syncEngine.resetChangeCursor()` after re-authentication or same-vault bundle import so pre-existing Drive files are pulled via `fullReconcile()` without deleting tracked index entries.
+- Reset only `startPageToken` via `syncEngine.resetChangeCursor()` after re-authentication or incoming cloud config OAuth token rotation so pre-existing Drive files are pulled via `fullReconcile()` without deleting tracked index entries.
 
 ### Sync Safety, Cross-Platform Paths & Echoes
 - Gate vault watchers until `app.workspace.onLayoutReady` completes ([`src/main.ts`](src/main.ts)) to prevent startup `create` event storms.
@@ -69,9 +73,9 @@ Load deeper docs only when your task crosses their boundary:
 
 ### Firebase Firestore Mobile Safeguards
 - Initialize Firebase Auth strictly with `inMemoryPersistence` and Firestore strictly with `memoryLocalCache()` and `experimentalAutoDetectLongPolling: true` (or `experimentalForceLongPolling: true`) to avoid iOS WKWebView IndexedDB deadlocks.
-- Always create a unique `FirebaseApp` name per connection and tear down with `unsubscribeSnapshot()` → `terminate(db)` → `deleteApp(app)` in `disconnect()`.
-- Firestore is an optional latency accelerator; every sync path must still converge solely via Google Drive `changes.list` / `fullReconcile()`.
+- Always create a unique `FirebaseApp` name per connection and tear down with `unsubscribeSnapshot()` + `unsubscribeConfigSnapshot()` → `terminate(db)` → `deleteApp(app)` in `disconnect()` (and in `fetchAccountEncryptedConfig` `finally` blocks).
+- Firestore is an optional latency accelerator and encrypted config channel; every file-sync path must still converge solely via Google Drive `changes.list` / `fullReconcile()`.
 
 ### Release & Hygiene Rules
-- Keep [`manifest.json`](manifest.json), [`package.json`](package.json), [`package-lock.json`](package-lock.json), and [`versions.json`](versions.json) versions aligned before tagging a release.
-- Never log, commit, or embed OAuth client secrets, refresh/access tokens, Firebase passwords, or `data.json` (gitignored).
+- Keep [`manifest.json`](manifest.json), [`package.json`](package.json), [`package-lock.json`](package-lock.json), and [`versions.json`](versions.json) versions aligned before tagging a release (`npm run release -- patch|minor|major` enforces clean tree, runs all checks, bumps all four files, commits, tags, and pushes).
+- Keep releases 100% generic and open-source: never bake personal Firebase configs or credentials into `main.js`, and never log, commit, or embed OAuth client secrets, refresh/access tokens, Firebase passwords, `.env.local`, or `data.json` (gitignored; only [`.env.local.example`](.env.local.example) is tracked).

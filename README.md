@@ -14,7 +14,7 @@ Fast, tri-directional personal Obsidian vault sync across **macOS**, **iOS**, an
 
 - **Obsidian:** `1.5.0` or newer (macOS, iOS, Android, Windows, or Linux).
 - **Google Cloud Project:** Google Drive API enabled + Desktop OAuth client (`https://www.googleapis.com/auth/drive` scope, Production mode recommended).
-- **Firebase Project *(optional)*:** Spark (Free) plan with Firestore Database + Email/Password Authentication for ~1–2 s real-time push signals.
+- **Firebase Project *(optional)*:** Spark (Free) plan with Firestore Database + Email/Password Authentication for ~1–2 s real-time push signals and zero-bundle Cloud Account Sign-In.
 - **Local development:** Node.js `22+` (matches CI in [`.github/workflows/release.yml`](.github/workflows/release.yml)) and `npm`.
 
 ## Install via BRAT (macOS, iOS & Android)
@@ -53,7 +53,7 @@ Commands defined in [`package.json`](package.json):
 | `npm test` | Run Vitest unit and 3-device sync/race test suites (`vitest run`) |
 | `npm run test:watch` | Run Vitest in watch mode |
 | `npm run build` | Typecheck and emit minified production bundle `main.js` |
-| `npm run dev:install` | Build and install into local MacBook vault from `.env.local` (`OBSIDIAN_VAULT_PATH`) |
+| `npm run dev:install` | Build and install into a local Obsidian vault from `.env.local` (`OBSIDIAN_VAULT_PATH`) |
 | `npm run release -- patch` | Verify, bump all 4 version files, commit, tag, and push GitHub Release for BRAT |
 
 ## Repository Structure & Documentation
@@ -61,26 +61,32 @@ Commands defined in [`package.json`](package.json):
 ```text
 obsidian-trisync/
 ├── src/
-│   ├── main.ts                # Obsidian Plugin entrypoint & lifecycle hooks
-│   ├── types.ts               # Settings, SyncIndex, Drive & Signal schemas
-│   ├── auth/googleAuth.ts     # Google OAuth 2.0 + encrypted Setup Bundle
-│   ├── drive/driveClient.ts   # Google Drive API v3 client (multipart/resumable/BFS)
-│   ├── signal/firestoreSignal.ts # Optional Firestore real-time signal bus
-│   ├── sync/                  # SyncEngine, VaultStore, merge3, ignore, echoSuppressor
-│   ├── crypto/md5.ts          # Pure TypeScript RFC 1321 MD5
-│   ├── utils/concurrency.ts   # TaskPool, KeyedMutex, withRetry, KeyedDebouncer
-│   └── ui/                    # Settings tab & Activity/Conflicts modal
-├── tests/                     # Vitest unit & 3-device chaos/race suites
-├── .github/workflows/         # Tag-triggered GitHub Release build workflow
-├── manifest.json              # Obsidian plugin manifest
-├── styles.css                 # Plugin UI styles
-├── versions.json              # Plugin-to-Obsidian minAppVersion map
-└── main.js                    # Local build output (generated, gitignored)
+│   ├── main.ts                  # Obsidian Plugin entrypoint, lifecycle hooks & cloud sign-in
+│   ├── types.ts                 # Settings, SyncIndex, Drive, Signal & Cloud Config schemas
+│   ├── auth/googleAuth.ts       # Google OAuth 2.0 (drive scope) + PBKDF2/AES-GCM config crypto
+│   ├── drive/driveClient.ts     # Google Drive API v3 client (multipart/resumable/BFS)
+│   ├── signal/firestoreSignal.ts # Firestore real-time signal bus & UID-scoped config channel
+│   ├── sync/                    # SyncEngine, VaultStore, configSync, merge3, ignore, echoSuppressor
+│   ├── crypto/md5.ts            # Pure TypeScript RFC 1321 MD5
+│   ├── utils/concurrency.ts     # TaskPool, KeyedMutex, withRetry, KeyedDebouncer
+│   └── ui/                      # Cloud Sign-In Settings tab & Activity/Conflicts modal
+├── scripts/
+│   ├── release.mjs              # One-command verify, version bump, commit, tag & push
+│   └── deploy-local.mjs         # Build & copy plugin files into a local Obsidian vault
+├── tests/                       # Vitest unit, config-sync & 3-device chaos/race suites
+├── docs/                        # Self-contained Architecture & Sync Flow HTML diagrams
+├── .github/workflows/           # Tag-triggered GitHub Release build workflow
+├── .env.local.example           # Template for local OBSIDIAN_VAULT_PATH dev deploys
+├── manifest.json                # Obsidian plugin manifest
+├── styles.css                   # Plugin UI styles
+├── versions.json                # Plugin-to-Obsidian minAppVersion map
+└── main.js                      # Local build output (generated, gitignored)
 ```
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Runtime entrypoints, module ownership, sync/merge/concurrency invariants, persistence contracts, and test coverage boundaries.
 - [AGENTS.md](AGENTS.md) — Model- and agent-agnostic repository rules, verification gates, and non-obvious invariants (with [CLAUDE.md](CLAUDE.md) delegating directly to `AGENTS.md`).
-- [SETUP.md](SETUP.md) — Step-by-step Google Cloud OAuth, Firebase Firestore, and mobile onboarding guide.
+- [SETUP.md](SETUP.md) — Step-by-step Google Cloud OAuth, Firebase Firestore, and multi-device onboarding guide.
+- [docs/trisync-architecture.html](docs/trisync-architecture.html) & [docs/trisync-sync-flow.html](docs/trisync-sync-flow.html) — Visual system architecture and end-to-end tri-directional sync flow diagrams.
 
 ## License
 
