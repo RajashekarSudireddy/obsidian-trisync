@@ -18,6 +18,9 @@ export interface TriSyncSettings {
   googleRefreshToken: string;
   googleAccessToken: string;
   googleTokenExpiresAt: number;
+  googleGrantedScope: string;
+  appliedConfigVersion: number;
+  autoSyncConfig: boolean;
   firebaseConfig: FirebaseWebConfig | null;
   firebaseEmail: string;
   firebasePassword: string;
@@ -48,6 +51,9 @@ export const DEFAULT_SETTINGS: TriSyncSettings = {
   googleRefreshToken: '',
   googleAccessToken: '',
   googleTokenExpiresAt: 0,
+  googleGrantedScope: '',
+  appliedConfigVersion: 0,
+  autoSyncConfig: true,
   firebaseConfig: null,
   firebaseEmail: '',
   firebasePassword: '',
@@ -157,9 +163,32 @@ export interface SignalDocument {
   seq: number;
   pulseId?: string;
   sender: string;
+  pluginVersion?: string;
   updatedAt: number;
   requiresDeltaSync?: boolean;
   entries: SignalEntry[];
+}
+
+export interface SharedConfigPayload {
+  vaultId: string;
+  vaultName: string;
+  vaultRootFolderId: string;
+  googleClientId: string;
+  googleClientSecret: string;
+  googleRefreshToken: string;
+  ignorePatterns: string[];
+  maxAttachmentSizeMB: number;
+  debounceMs: number;
+  syncIntervalMinutes: number;
+}
+
+export interface EncryptedConfigDocument {
+  version: number;
+  sender: string;
+  senderName?: string;
+  pluginVersion?: string;
+  updatedAt: number;
+  ciphertext: string;
 }
 
 export type SyncStatusState =
@@ -185,18 +214,18 @@ export interface ConflictRecord {
   reason: string;
 }
 
-export interface SetupBundlePayload {
-  vaultId: string;
-  vaultName: string;
-  vaultRootFolderId: string;
-  googleClientId: string;
-  googleClientSecret: string;
-  googleRefreshToken: string;
-  firebaseConfig: FirebaseWebConfig | null;
-  firebaseEmail: string;
-  firebasePassword: string;
-  ignorePatterns: string[];
-  maxAttachmentSizeMB: number;
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string): [number, number, number] | null => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v.trim());
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
 }
 
 export const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';

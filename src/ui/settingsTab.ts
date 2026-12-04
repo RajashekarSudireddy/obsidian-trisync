@@ -1,139 +1,7 @@
-import { App, Modal, Notice, Platform, PluginSettingTab, Setting } from 'obsidian';
-import {
-  exportEncryptedSetupBundle,
-  importEncryptedSetupBundle,
-} from '../auth/googleAuth';
-import type { FirebaseWebConfig, TriSyncSettings } from '../types';
+import { App, Notice, Platform, PluginSettingTab, Setting } from 'obsidian';
+import { hasFullDriveScope } from '../auth/googleAuth';
+import type { FirebaseWebConfig } from '../types';
 import type TriSyncPlugin from '../main';
-
-class ExportBundleModal extends Modal {
-  private pin = '';
-
-  constructor(
-    app: App,
-    private readonly settings: TriSyncSettings,
-    private readonly ensureRootFolderId?: () => Promise<void>
-  ) {
-    super(app);
-  }
-
-  onOpen(): void {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.createEl('h2', { text: 'Export PIN-Encrypted Setup Bundle' });
-    contentEl.createEl('p', {
-      text: 'Encrypts your Google Drive OAuth, Vault Root Folder ID, and Firebase config with AES-256-GCM + PBKDF2 so raw secrets never sit in clipboard history. Device ID is excluded automatically.',
-      cls: 'setting-item-description',
-    });
-
-    let outputArea: HTMLTextAreaElement;
-
-    new Setting(contentEl)
-      .setName('One-time PIN (min 4 chars)')
-      .setDesc('Enter the same PIN when importing on iPhone or Android.')
-      .addText((text) => {
-        text.inputEl.type = 'password';
-        text.setPlaceholder('e.g. 849201');
-        text.onChange((val) => {
-          this.pin = val;
-        });
-      });
-
-    new Setting(contentEl).addButton((btn) =>
-      btn
-        .setButtonText('Encrypt & Copy to Clipboard')
-        .setCta()
-        .onClick(async () => {
-          try {
-            if (this.ensureRootFolderId) {
-              await this.ensureRootFolderId();
-            }
-            const encrypted = await exportEncryptedSetupBundle(this.settings, this.pin);
-            outputArea.value = encrypted;
-            if (navigator.clipboard?.writeText) {
-              await navigator.clipboard.writeText(encrypted);
-              new Notice('Encrypted Setup Bundle copied to clipboard!');
-            } else {
-              new Notice('Encrypted Setup Bundle generated below — copy it manually.');
-            }
-          } catch (err) {
-            new Notice(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        })
-    );
-
-    outputArea = contentEl.createEl('textarea', {
-      cls: 'trisync-textarea',
-      attr: { readonly: 'true', placeholder: 'TRISYNC1:... encrypted bundle appears here' },
-    });
-  }
-
-  onClose(): void {
-    this.contentEl.empty();
-  }
-}
-
-class ImportBundleModal extends Modal {
-  private bundleText = '';
-  private pin = '';
-
-  constructor(
-    app: App,
-    private readonly onImported: (
-      imported: Awaited<ReturnType<typeof importEncryptedSetupBundle>>
-    ) => Promise<void>
-  ) {
-    super(app);
-  }
-
-  onOpen(): void {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.createEl('h2', { text: 'Import PIN-Encrypted Setup Bundle' });
-    contentEl.createEl('p', {
-      text: 'Paste the TRISYNC1:... bundle exported from your MacBook and enter the PIN. A fresh unique Device ID will be generated for this device.',
-      cls: 'setting-item-description',
-    });
-
-    const area = contentEl.createEl('textarea', {
-      cls: 'trisync-textarea',
-      attr: { placeholder: 'Paste TRISYNC1:... bundle here' },
-    });
-    area.addEventListener('input', () => {
-      this.bundleText = area.value;
-    });
-
-    new Setting(contentEl)
-      .setName('Decryption PIN')
-      .addText((text) => {
-        text.inputEl.type = 'password';
-        text.setPlaceholder('Enter PIN');
-        text.onChange((val) => {
-          this.pin = val;
-        });
-      });
-
-    new Setting(contentEl).addButton((btn) =>
-      btn
-        .setButtonText('Decrypt & Apply')
-        .setCta()
-        .onClick(async () => {
-          try {
-            const result = await importEncryptedSetupBundle(this.bundleText, this.pin);
-            await this.onImported(result);
-            new Notice('Setup Bundle imported! New Device ID assigned.');
-            this.close();
-          } catch (err) {
-            new Notice(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        })
-    );
-  }
-
-  onClose(): void {
-    this.contentEl.empty();
-  }
-}
 
 export class TriSyncSettingTab extends PluginSettingTab {
   constructor(app: App, private readonly plugin: TriSyncPlugin) {
@@ -151,14 +19,177 @@ export class TriSyncSettingTab extends PluginSettingTab {
       const banner = containerEl.createDiv({ cls: 'trisync-banner is-error' });
       banner.createEl('strong', { text: 'Google OAuth Paused (invalid_grant): ' });
       banner.createSpan({
-        text: `${this.plugin.authManager.getCircuitReason()}. Ensure your GCP OAuth Consent Screen is in Production mode and sign in again.`,
+        text: `${this.plugin.authManager.getCircuitReason()}. Ensure your GCP OAuth Consent Screen is in Production mode and sign in again on MacBook.`,
       });
     } else if (this.plugin.authManager.isConfigured()) {
-      const banner = containerEl.createDiv({ cls: 'trisync-banner is-success' });
-      banner.setText(
-        `Google Drive connected · Vault Root ID: ${s.vaultRootFolderId || '(pending initial sync)'} · Firestore: ${this.plugin.signalBus?.isConnected() ? 'Live' : 'Disconnected (Drive fallback)'}`
+      const hasKnownScope = Boolean(s.googleGrantedScope);
+      const hasFullScope = hasFullDriveScope(s.googleGrantedScope);
+      if (hasKnownScope && !hasFullScope) {
+        const warn = containerEl.createDiv({ cls: 'trisync-banner is-error' });
+        warn.createEl('strong', { text: 'Limited Google Drive scope detected: ' });
+        warn.createSpan({
+          text: `Active token only has "${s.googleGrantedScope}" (missing full "drive" scope), so files created directly in Google Drive are hidden. Re-authenticate on MacBook and check the full Drive access box.`,
+        });
+      } else {
+        const scopeLabel = hasKnownScope ? 'drive' : 'verifying on next refresh';
+        const configSyncLabel =
+          s.autoSyncConfig && this.plugin.signalBus?.isConnected()
+            ? 'Cloud config: Active'
+            : 'Cloud config: Sign in below';
+        const banner = containerEl.createDiv({ cls: 'trisync-banner is-success' });
+        banner.setText(
+          `Google Drive connected (${scopeLabel}) · Vault Root ID: ${s.vaultRootFolderId || '(pending initial sync)'} · Firestore: ${this.plugin.signalBus?.isConnected() ? 'Live' : 'Disconnected'} · ${configSyncLabel}`
+        );
+      }
+    }
+
+    if (this.plugin.isOutdatedAgainstPeer()) {
+      const peerVer = this.plugin.getLatestPeerPluginVersion();
+      const verBanner = containerEl.createDiv({ cls: 'trisync-banner is-error' });
+      verBanner.createEl('strong', { text: 'Plugin version mismatch: ' });
+      verBanner.createSpan({
+        text: `This device is running TriSync v${this.plugin.manifest.version}, while another device is on v${peerVer}. Update via BRAT so all devices stay aligned.`,
+      });
+    }
+
+    // --- Cloud Account Sign-In (Zero-Bundle Multi-Device Setup) ---
+    containerEl.createEl('h3', { text: 'Cloud Account Sign-In (MacBook, iPhone & Android)' });
+
+    const signInDesc = containerEl.createEl('p', {
+      text: 'Paste your Firebase Web Config JSON and sign in with your Firebase Email & Password on any device to automatically restore your encrypted vault settings & Google Drive credentials — no Setup Bundles needed.',
+      cls: 'setting-item-description',
+    });
+    signInDesc.style.marginBottom = '12px';
+
+    new Setting(containerEl)
+      .setName('Firebase Web Config JSON')
+      .setDesc('Paste the JSON object from Firebase Project Settings -> Web App.')
+      .addTextArea((area) => {
+        area.inputEl.addClass('trisync-textarea');
+        area.setPlaceholder('{"apiKey":"...","projectId":"...","appId":"..."}');
+        area.setValue(s.firebaseConfig ? JSON.stringify(s.firebaseConfig, null, 2) : '');
+        area.onChange(async (val) => {
+          const trimmed = val.trim();
+          if (!trimmed) {
+            s.firebaseConfig = null;
+            await this.plugin.saveSettings();
+            return;
+          }
+          try {
+            const parsed = JSON.parse(trimmed) as FirebaseWebConfig;
+            if (parsed.apiKey && parsed.projectId) {
+              s.firebaseConfig = parsed;
+              await this.plugin.saveSettings();
+            }
+          } catch {
+            // Wait until valid JSON is finished
+          }
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('Account email')
+      .setDesc('Your personal Firebase Auth email.')
+      .addText((text) =>
+        text
+          .setPlaceholder('you@example.com')
+          .setValue(s.firebaseEmail)
+          .onChange(async (val) => {
+            s.firebaseEmail = val.trim();
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName('Account password')
+      .setDesc('Used to authenticate and derive the local AES-256-GCM key for your encrypted cloud config (never stored in Firestore).')
+      .addText((text) => {
+        text.inputEl.type = 'password';
+        text.setPlaceholder('Enter password');
+        text.setValue(s.firebasePassword).onChange(async (val) => {
+          s.firebasePassword = val;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    const cloudActions = new Setting(containerEl)
+      .setName('Sign in & sync across devices')
+      .setDesc(
+        this.plugin.signalBus?.isConnected()
+          ? 'Connected to Firebase. Click Sign In & Restore to re-pull cloud config, or Push Config Now to broadcast changes.'
+          : 'Restores your encrypted vault config on new devices, or connects and seeds it from your first desktop device.'
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(
+            this.plugin.signalBus?.isConnected() ? 'Restore / Re-sync Config' : 'Sign In & Sync Vault'
+          )
+          .setCta()
+          .onClick(async () => {
+            btn.setDisabled(true);
+            try {
+              const outcome = await this.plugin.signInAndSyncFromCloud();
+              if (outcome === 'restored') {
+                new Notice('TriSync signed in! Cloud config restored and vault sync started.');
+              } else if (outcome === 'seeded') {
+                new Notice('TriSync connected and encrypted cloud config saved for all devices!');
+              } else {
+                new Notice(
+                  'Firebase connected! Now sign in with Google Drive below to finish first-time setup.',
+                  8000
+                );
+              }
+              this.display();
+            } catch (err) {
+              new Notice(
+                `Cloud sign-in failed: ${err instanceof Error ? err.message : String(err)}`,
+                10_000
+              );
+            } finally {
+              btn.setDisabled(false);
+            }
+          })
+      );
+
+    if (this.plugin.authManager.isConfigured()) {
+      cloudActions.addButton((btn) =>
+        btn.setButtonText('Push Config Now').onClick(async () => {
+          btn.setDisabled(true);
+          try {
+            await this.plugin.publishSharedConfigNow(false);
+            this.display();
+          } catch (err) {
+            new Notice(`Config push failed: ${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            btn.setDisabled(false);
+          }
+        })
       );
     }
+
+    new Setting(containerEl)
+      .setName('Auto-sync shared config across devices')
+      .setDesc(
+        'Automatically syncs Google Drive re-auth tokens and shared preferences encrypted via Firestore (never overwrites Device ID/Name).'
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(s.autoSyncConfig).onChange(async (val) => {
+          s.autoSyncConfig = val;
+          await this.plugin.saveSettings();
+          this.display();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('Force Firestore long polling')
+      .setDesc('Enable if a corporate proxy or iOS network blocks WebChannel streaming.')
+      .addToggle((toggle) =>
+        toggle.setValue(s.forceLongPolling).onChange(async (val) => {
+          s.forceLongPolling = val;
+          await this.plugin.saveSettings();
+          await this.plugin.reconnectSignalBus().catch(() => {});
+        })
+      );
 
     // --- Device & Vault ---
     containerEl.createEl('h3', { text: 'Device & Vault Identity' });
@@ -186,12 +217,13 @@ export class TriSyncSettingTab extends PluginSettingTab {
           .onChange(async (val) => {
             s.vaultName = val.trim() || 'ObsidianVault';
             await this.plugin.saveSettings();
+            this.plugin.scheduleSharedConfigPublish();
           })
       );
 
     new Setting(containerEl)
       .setName('Vault ID (Firestore signal doc)')
-      .setDesc('Shared identifier across all devices syncing this vault.')
+      .setDesc('Shared automatically across all devices signed into your Cloud Account.')
       .addText((text) =>
         text.setValue(s.vaultId).onChange(async (val) => {
           s.vaultId = val.trim();
@@ -201,7 +233,7 @@ export class TriSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Vault Root Folder ID')
-      .setDesc('Populated automatically on first sync and shared via Setup Bundle to prevent duplicate Drive folders.')
+      .setDesc('Populated automatically on first sync and synced via your Cloud Account to prevent duplicate Drive folders.')
       .addText((text) =>
         text
           .setPlaceholder('Auto-resolved on initial sync')
@@ -209,62 +241,7 @@ export class TriSyncSettingTab extends PluginSettingTab {
           .onChange(async (val) => {
             s.vaultRootFolderId = val.trim();
             await this.plugin.saveSettings();
-          })
-      );
-
-    // --- Mobile Onboarding (Setup Bundle) ---
-    containerEl.createEl('h3', { text: 'Mobile Onboarding (PIN-Encrypted Setup Bundle)' });
-
-    new Setting(containerEl)
-      .setName('Setup Bundle')
-      .setDesc(
-        'Sign in once on MacBook, export a PIN-encrypted bundle, and import it on iPhone & Android.'
-      )
-      .addButton((btn) =>
-        btn.setButtonText('Export Setup Bundle').onClick(() => {
-          new ExportBundleModal(this.app, s, () =>
-            this.plugin.ensureVaultRootFolderForExport()
-          ).open();
-        })
-      )
-      .addButton((btn) =>
-        btn
-          .setButtonText('Import Setup Bundle')
-          .setCta()
-          .onClick(() => {
-            new ImportBundleModal(this.app, async ({ payload, newDeviceId }) => {
-              const previousRootId = s.vaultRootFolderId;
-              s.vaultId = payload.vaultId || s.vaultId;
-              s.vaultName = payload.vaultName || s.vaultName;
-              s.vaultRootFolderId = payload.vaultRootFolderId;
-              s.googleClientId = payload.googleClientId;
-              s.googleClientSecret = payload.googleClientSecret;
-              s.googleRefreshToken = payload.googleRefreshToken;
-              s.googleAccessToken = '';
-              s.googleTokenExpiresAt = 0;
-              s.firebaseConfig = payload.firebaseConfig;
-              s.firebaseEmail = payload.firebaseEmail;
-              s.firebasePassword = payload.firebasePassword;
-              s.ignorePatterns = payload.ignorePatterns;
-              s.maxAttachmentSizeMB = payload.maxAttachmentSizeMB;
-              // Always assign fresh unique per-device ID!
-              s.deviceId = newDeviceId;
-
-              if (
-                previousRootId &&
-                payload.vaultRootFolderId &&
-                previousRootId !== payload.vaultRootFolderId
-              ) {
-                await this.plugin.syncEngine.resetForNewVaultRoot(
-                  payload.vaultRootFolderId
-                );
-              } else {
-                await this.plugin.syncEngine.resetChangeCursor();
-              }
-              await this.plugin.saveSettings();
-              await this.plugin.reinitializeServices();
-              this.display();
-            }).open();
+            this.plugin.scheduleSharedConfigPublish();
           })
       );
 
@@ -273,7 +250,7 @@ export class TriSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Google OAuth Client ID')
-      .setDesc('Desktop app OAuth client from Google Cloud Console (Production mode).')
+      .setDesc('Desktop app OAuth client from Google Cloud Console (Production mode). Synced automatically to mobile.')
       .addText((text) =>
         text.setValue(s.googleClientId).onChange(async (val) => {
           s.googleClientId = val.trim();
@@ -283,7 +260,7 @@ export class TriSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Google OAuth Client Secret')
-      .setDesc('Required by Google for Desktop OAuth token/refresh endpoints alongside PKCE.')
+      .setDesc('Required by Google for Desktop OAuth token/refresh endpoints alongside PKCE. Synced automatically to mobile.')
       .addText((text) => {
         text.inputEl.type = 'password';
         text.setValue(s.googleClientSecret).onChange(async (val) => {
@@ -296,8 +273,8 @@ export class TriSyncSettingTab extends PluginSettingTab {
       .setName('Google Drive authorization')
       .setDesc(
         Platform.isDesktopApp
-          ? 'Opens your browser to authenticate via temporary 127.0.0.1 loopback (120s timeout).'
-          : 'On mobile, use Import Setup Bundle above to transfer your MacBook credentials securely.'
+          ? 'Opens your browser to authenticate via temporary 127.0.0.1 loopback (120s timeout) and automatically pushes the refreshed token to mobile.'
+          : 'Synced automatically from your Cloud Account above. Re-authenticate on MacBook if your Google token ever expires.'
       );
 
     if (Platform.isDesktopApp) {
@@ -338,90 +315,19 @@ export class TriSyncSettingTab extends PluginSettingTab {
             s.googleRefreshToken = '';
             s.googleAccessToken = '';
             s.googleTokenExpiresAt = 0;
+            s.googleGrantedScope = '';
             await this.plugin.saveSettings();
             this.plugin.authManager.updateCredentials({
               refreshToken: '',
               accessToken: '',
               tokenExpiresAt: 0,
+              grantedScope: '',
             });
             new Notice('Signed out of Google Drive.');
             this.display();
           })
       );
     }
-
-    // --- Firebase Firestore Signal Bus ---
-    containerEl.createEl('h3', { text: 'Firebase Firestore Real-Time Signal (Spark Free Tier)' });
-
-    new Setting(containerEl)
-      .setName('Firebase Web Config JSON')
-      .setDesc('Paste the JSON object from Firebase Project Settings -> Web App.')
-      .addTextArea((area) => {
-        area.inputEl.addClass('trisync-textarea');
-        area.setPlaceholder('{"apiKey":"...","projectId":"...","appId":"..."}');
-        area.setValue(s.firebaseConfig ? JSON.stringify(s.firebaseConfig, null, 2) : '');
-        area.onChange(async (val) => {
-          const trimmed = val.trim();
-          if (!trimmed) {
-            s.firebaseConfig = null;
-            await this.plugin.saveSettings();
-            return;
-          }
-          try {
-            const parsed = JSON.parse(trimmed) as FirebaseWebConfig;
-            if (parsed.apiKey && parsed.projectId) {
-              s.firebaseConfig = parsed;
-              await this.plugin.saveSettings();
-            }
-          } catch {
-            // Wait until valid JSON is finished
-          }
-        });
-      });
-
-    new Setting(containerEl)
-      .setName('Firebase Auth Email')
-      .addText((text) =>
-        text.setValue(s.firebaseEmail).onChange(async (val) => {
-          s.firebaseEmail = val.trim();
-          await this.plugin.saveSettings();
-        })
-      );
-
-    new Setting(containerEl)
-      .setName('Firebase Auth Password')
-      .addText((text) => {
-        text.inputEl.type = 'password';
-        text.setValue(s.firebasePassword).onChange(async (val) => {
-          s.firebasePassword = val;
-          await this.plugin.saveSettings();
-        });
-      });
-
-    new Setting(containerEl)
-      .setName('Force Firestore long polling')
-      .setDesc('Enable if a corporate proxy or iOS network blocks WebChannel streaming.')
-      .addToggle((toggle) =>
-        toggle.setValue(s.forceLongPolling).onChange(async (val) => {
-          s.forceLongPolling = val;
-          await this.plugin.saveSettings();
-          await this.plugin.reconnectSignalBus();
-        })
-      );
-
-    new Setting(containerEl)
-      .setName('Reconnect Firestore Signal Bus')
-      .addButton((btn) =>
-        btn.setButtonText('Connect / Test').onClick(async () => {
-          try {
-            await this.plugin.reconnectSignalBus();
-            new Notice('Firestore real-time signal connected!');
-            this.display();
-          } catch (err) {
-            new Notice(`Firestore connection failed: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        })
-      );
 
     // --- Sync Preferences ---
     containerEl.createEl('h3', { text: 'Sync Preferences' });
@@ -446,6 +352,22 @@ export class TriSyncSettingTab extends PluginSettingTab {
             s.debounceMs = parsed;
             this.plugin.debouncer.setDefaultDelay(parsed);
             await this.plugin.saveSettings();
+            this.plugin.scheduleSharedConfigPublish();
+          }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('Google Drive poll interval (minutes)')
+      .setDesc('How often to check Google Drive directly for external edits when idle (1–60 min; default 5).')
+      .addText((text) =>
+        text.setValue(String(s.syncIntervalMinutes)).onChange(async (val) => {
+          const parsed = Number(val);
+          if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 60) {
+            s.syncIntervalMinutes = Math.round(parsed);
+            await this.plugin.saveSettings();
+            this.plugin.restartPeriodicSyncTimer();
+            this.plugin.scheduleSharedConfigPublish();
           }
         })
       );
@@ -459,6 +381,7 @@ export class TriSyncSettingTab extends PluginSettingTab {
           if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 500) {
             s.maxAttachmentSizeMB = parsed;
             await this.plugin.saveSettings();
+            this.plugin.scheduleSharedConfigPublish();
           }
         })
       );
@@ -475,6 +398,7 @@ export class TriSyncSettingTab extends PluginSettingTab {
             .map((line) => line.trim())
             .filter((line) => line.length > 0);
           await this.plugin.saveSettings();
+          this.plugin.scheduleSharedConfigPublish();
         });
       });
 

@@ -1,13 +1,21 @@
 # TriSync (`obsidian-trisync`)
 
-Fast, tri-directional personal Obsidian vault sync across **macOS**, **iOS**, and **Android**, powered by **Google Drive API v3 (`drive` scope)** and **Firebase Firestore (Spark Free Tier)** real-time change signals.
+Fast, tri-directional personal Obsidian vault sync across **macOS**, **iOS**, and **Android** (plus Windows/Linux), powered by **Google Drive API v3 (`drive` scope)** and optional **Firebase Firestore (Spark Free Tier)** real-time change signals.
 
 ## Features
 
-- **100% Free Google Backend ($0/mo, no billing card):** Files live as normal browsable `.md` notes and attachments inside `My Drive/ObsidianSync/<VaultName>/`, accelerated by a single lightweight Firestore Spark real-time signal document.
-- **Fast Sync (~1–2s active, <1s mobile resume):** Direct targeted file pulls via Firestore `onSnapshot` signals, with incremental Google Drive `changes.list` delta sync fallback.
-- **Smart 3-Way Line Merge:** Auto-merges non-overlapping offline edits using local base snapshots (`bases/<driveId>.txt`), validates `.canvas` JSON merges, and writes Android-safe conflict copies (`YYYY-MM-DD HHmmss`) only when the same lines or binary files collide.
-- **Mobile-First (`isDesktopOnly: false`):** Zero Node.js runtime dependencies on iOS/Android, PIN-encrypted WebCrypto (AES-256-GCM + PBKDF2) Setup Bundle for fast Mac → iPhone/Android onboarding.
+- **Free Personal Google Backend:** Files live as normal browsable `.md` notes and attachments inside `My Drive/ObsidianSync/<VaultName>/`, accelerated by a single lightweight Firestore Spark signal document (with full Google Drive `changes.list` fallback during Firestore outages).
+- **Direct Google Drive Sync:** Files and folders created, uploaded, or moved directly into `My Drive/ObsidianSync/<VaultName>/` sync into your local Obsidian vault alongside edits made in Obsidian (native Google Workspace files such as Google Docs/Sheets are safely skipped).
+- **Fast Sync & Mobile Resume:** Targeted single-`GET` file pulls via Firestore `onSnapshot` signals, incremental `changes.list` delta sync, immediate typing-debounce flush on backgrounding, and automatic mobile socket reconnect after background suspension.
+- **Smart 3-Way Line Merge:** Auto-merges non-overlapping edits using per-`driveId` base snapshots (`bases/<driveId>.txt`), validates `.canvas`/`.json` merges, and writes Android/Windows-safe conflict copies (`YYYY-MM-DD HHmmss`) only when edits collide.
+- **Mobile-First (`isDesktopOnly: false`):** Browser-clean ES2020 bundle with zero Node.js runtime dependencies on mobile, plus zero-bundle **Email + Password Cloud Sign-In** (password-derived PBKDF2 + AES-256-GCM config sync over UID-locked Firestore).
+
+## Requirements
+
+- **Obsidian:** `1.5.0` or newer (macOS, iOS, Android, Windows, or Linux).
+- **Google Cloud Project:** Google Drive API enabled + Desktop OAuth client (`https://www.googleapis.com/auth/drive` scope, Production mode recommended).
+- **Firebase Project *(optional)*:** Spark (Free) plan with Firestore Database + Email/Password Authentication for ~1–2 s real-time push signals.
+- **Local development:** Node.js `22+` (matches CI in [`.github/workflows/release.yml`](.github/workflows/release.yml)) and `npm`.
 
 ## Install via BRAT (macOS, iOS & Android)
 
@@ -21,9 +29,9 @@ Fast, tri-directional personal Obsidian vault sync across **macOS**, **iOS**, an
 
 ## Configuration
 
-Follow [SETUP.md](./SETUP.md) for the one-time Google Drive OAuth (`drive`, Production mode) and Firebase Firestore Spark setup, then use **Export / Import Setup Bundle** to onboard iPhone and Android in under a minute.
+Follow [SETUP.md](SETUP.md) for Google Drive OAuth (`drive` scope, Production mode), Firebase Firestore Spark setup, and zero-bundle **Email + Password Cloud Sign-In** for MacBook, iPhone, and Android.
 
-## Development
+## Quick Start (Build from Source)
 
 ```bash
 npm install
@@ -31,3 +39,49 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+Copy the generated `main.js` (gitignored) together with [`manifest.json`](manifest.json) and [`styles.css`](styles.css) into `<YourVault>/.obsidian/plugins/obsidian-trisync/`.
+
+## Development & Verification
+
+Commands defined in [`package.json`](package.json):
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Run `esbuild` in watch mode with inline sourcemaps |
+| `npm run typecheck` | Run strict TypeScript checking (`tsc --noEmit`) |
+| `npm test` | Run Vitest unit and 3-device sync/race test suites (`vitest run`) |
+| `npm run test:watch` | Run Vitest in watch mode |
+| `npm run build` | Typecheck and emit minified production bundle `main.js` |
+| `npm run dev:install` | Build and install into local MacBook vault from `.env.local` (`OBSIDIAN_VAULT_PATH`) |
+| `npm run release -- patch` | Verify, bump all 4 version files, commit, tag, and push GitHub Release for BRAT |
+
+## Repository Structure & Documentation
+
+```text
+obsidian-trisync/
+├── src/
+│   ├── main.ts                # Obsidian Plugin entrypoint & lifecycle hooks
+│   ├── types.ts               # Settings, SyncIndex, Drive & Signal schemas
+│   ├── auth/googleAuth.ts     # Google OAuth 2.0 + encrypted Setup Bundle
+│   ├── drive/driveClient.ts   # Google Drive API v3 client (multipart/resumable/BFS)
+│   ├── signal/firestoreSignal.ts # Optional Firestore real-time signal bus
+│   ├── sync/                  # SyncEngine, VaultStore, merge3, ignore, echoSuppressor
+│   ├── crypto/md5.ts          # Pure TypeScript RFC 1321 MD5
+│   ├── utils/concurrency.ts   # TaskPool, KeyedMutex, withRetry, KeyedDebouncer
+│   └── ui/                    # Settings tab & Activity/Conflicts modal
+├── tests/                     # Vitest unit & 3-device chaos/race suites
+├── .github/workflows/         # Tag-triggered GitHub Release build workflow
+├── manifest.json              # Obsidian plugin manifest
+├── styles.css                 # Plugin UI styles
+├── versions.json              # Plugin-to-Obsidian minAppVersion map
+└── main.js                    # Local build output (generated, gitignored)
+```
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Runtime entrypoints, module ownership, sync/merge/concurrency invariants, persistence contracts, and test coverage boundaries.
+- [AGENTS.md](AGENTS.md) — Model- and agent-agnostic repository rules, verification gates, and non-obvious invariants (with [CLAUDE.md](CLAUDE.md) delegating directly to `AGENTS.md`).
+- [SETUP.md](SETUP.md) — Step-by-step Google Cloud OAuth, Firebase Firestore, and mobile onboarding guide.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

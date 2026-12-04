@@ -8,14 +8,25 @@ import {
 } from 'obsidian';
 import {
   GoogleAuthManager,
+  hasFullDriveScope,
   type HttpRequestFn,
 } from './auth/googleAuth';
 import { GoogleDriveClient } from './drive/driveClient';
-import { FirestoreSignalBus } from './signal/firestoreSignal';
+import {
+  FirestoreSignalBus,
+  fetchAccountEncryptedConfig,
+} from './signal/firestoreSignal';
+import {
+  applyIncomingEncryptedConfig,
+  createEncryptedConfigDocument,
+  isPeerVersionNewer,
+} from './sync/configSync';
 import { SyncEngine } from './sync/syncEngine';
 import { ObsidianVaultAdapter } from './sync/vaultStore';
 import {
   DEFAULT_SETTINGS,
+  compareSemver,
+  type EncryptedConfigDocument,
   type SyncStatusState,
   type TriSyncSettings,
 } from './types';
@@ -64,6 +75,11 @@ export default class TriSyncPlugin extends Plugin {
   private statusBarEl: HTMLElement | null = null;
   private statusDotEl: HTMLElement | null = null;
   private statusTextEl: HTMLElement | null = null;
+  private configUnsubscribe: (() => void) | null = null;
+  private periodicSyncTimerId: number | null = null;
+  private configPublishTimer: ReturnType<typeof setTimeout> | null = null;
+  private applyingRemoteConfig = false;
+  private latestPeerPluginVersion: string | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -85,6 +101,7 @@ export default class TriSyncPlugin extends Plugin {
         refreshToken: this.settings.googleRefreshToken,
         accessToken: this.settings.googleAccessToken,
         tokenExpiresAt: this.settings.googleTokenExpiresAt,
+        grantedScope: this.settings.googleGrantedScope,
       },
       httpRequest,
       isDesktop: Platform.isDesktopApp,
@@ -92,6 +109,9 @@ export default class TriSyncPlugin extends Plugin {
         this.settings.googleAccessToken = tokens.accessToken;
         this.settings.googleRefreshToken = tokens.refreshToken;
         this.settings.googleTokenExpiresAt = tokens.tokenExpiresAt;
+        if (typeof tokens.grantedScope === 'string' && tokens.grantedScope.length > 0) {
+          this.settings.googleGrantedScope = tokens.grantedScope;
+        }
         await this.saveSettings();
       },
       onAuthCircuitTripped: (reason) => {
@@ -172,21 +192,40 @@ export default class TriSyncPlugin extends Plugin {
       }
     });
 
-    // Periodic fallback delta sync (covers extended Firestore outages)
-    this.registerInterval(
-      window.setInterval(() => {
-        if (!this.vaultReady || !this.settings.autoSyncEnabled || !this.authManager.isConfigured()) {
-          return;
-        }
-        void this.syncEngine.runDeltaSync().catch(() => {
-          // Logged inside SyncEngine
-        });
-      }, Math.max(1, this.settings.syncIntervalMinutes) * 60_000)
-    );
+    // Periodic fallback delta sync (covers extended Firestore outages & direct Google Drive edits)
+    this.restartPeriodicSyncTimer();
+  }
+
+  restartPeriodicSyncTimer(): void {
+    if (this.periodicSyncTimerId !== null) {
+      window.clearInterval(this.periodicSyncTimerId);
+      this.periodicSyncTimerId = null;
+    }
+    const intervalMs = Math.max(1, this.settings.syncIntervalMinutes || 5) * 60_000;
+    this.periodicSyncTimerId = window.setInterval(() => {
+      if (!this.vaultReady || !this.settings.autoSyncEnabled || !this.authManager.isConfigured()) {
+        return;
+      }
+      void this.syncEngine.runDeltaSync().catch(() => {
+        // Logged inside SyncEngine
+      });
+    }, intervalMs);
   }
 
   onunload(): void {
     this.vaultReady = false;
+    if (this.periodicSyncTimerId !== null) {
+      window.clearInterval(this.periodicSyncTimerId);
+      this.periodicSyncTimerId = null;
+    }
+    if (this.configPublishTimer !== null) {
+      clearTimeout(this.configPublishTimer);
+      this.configPublishTimer = null;
+    }
+    if (this.configUnsubscribe) {
+      this.configUnsubscribe();
+      this.configUnsubscribe = null;
+    }
     this.debouncer?.clear();
     this.syncEngine?.dispose();
     this.authManager?.dispose();
@@ -371,40 +410,205 @@ export default class TriSyncPlugin extends Plugin {
     this.settings.googleAccessToken = tokens.accessToken;
     this.settings.googleRefreshToken = tokens.refreshToken;
     this.settings.googleTokenExpiresAt = tokens.tokenExpiresAt;
+    this.settings.googleGrantedScope = tokens.grantedScope ?? '';
     await this.saveSettings();
+    if (tokens.grantedScope && !hasFullDriveScope(tokens.grantedScope)) {
+      new Notice(
+        'TriSync warning: Google did not grant full "drive" scope. Re-authenticate and check the full Google Drive access box so files created directly in Drive can sync.',
+        12_000
+      );
+    }
     // Reset Drive change cursor so the next sync performs a full reconcile and picks up
     // any files created directly in Google Drive prior to (re-)authentication.
     await this.syncEngine.resetChangeCursor();
-    await this.ensureVaultRootFolderForExport().catch(() => {});
+    await this.ensureVaultRootFolderResolved().catch(() => {});
+    if (this.settings.autoSyncConfig && this.signalBus?.isConnected() && this.settings.firebasePassword) {
+      await this.publishSharedConfigNow(true).catch(() => {});
+    }
     if (this.settings.autoSyncEnabled) {
       void this.syncEngine.runDeltaSync().catch(() => {});
     }
   }
 
   /**
-   * Ensures `settings.vaultRootFolderId` is resolved on Drive before exporting a Setup Bundle
-   * so mobile devices never receive an empty root folder ID.
+   * Ensures `settings.vaultRootFolderId` is resolved on Drive before publishing cloud config
+   * so newly signed-in devices never receive an empty root folder ID.
    */
-  async ensureVaultRootFolderForExport(): Promise<void> {
-    if (this.settings.vaultRootFolderId || !this.authManager.isConfigured()) {
+  async ensureVaultRootFolderResolved(): Promise<void> {
+    if (!this.settings.vaultRootFolderId && this.authManager.isConfigured()) {
+      const rootId = await this.driveClient.ensureVaultRootFolder(
+        this.settings.vaultName || 'ObsidianVault'
+      );
+      this.settings.vaultRootFolderId = rootId;
+      await this.saveSettings();
+    }
+  }
+
+  /**
+   * Zero-bundle onboarding & cloud sign-in:
+   * Signs into Firebase Auth with Email + Password, fetches `sync_signals/uid_<uid>__config`,
+   * decrypts shared vault & Google Drive settings with the user's password, and starts syncing.
+   * If no cloud config exists yet and Google Drive is already configured on this device,
+   * automatically seeds the cloud config for other devices.
+   */
+  async signInAndSyncFromCloud(): Promise<'restored' | 'seeded' | 'needs-google-auth'> {
+    const firebaseConfig = this.settings.firebaseConfig;
+    if (!firebaseConfig || !firebaseConfig.apiKey || !firebaseConfig.projectId) {
+      throw new Error(
+        'Paste your Firebase Web Config JSON (from Firebase Project Settings -> Web App) first.'
+      );
+    }
+
+    const { configDoc } = await fetchAccountEncryptedConfig({
+      firebaseConfig,
+      email: this.settings.firebaseEmail,
+      password: this.settings.firebasePassword,
+      forceLongPolling: this.settings.forceLongPolling,
+    });
+
+    if (configDoc) {
+      const res = await applyIncomingEncryptedConfig(this.settings, configDoc, {
+        forceBootstrap: true,
+      });
+      if (!res.applied) {
+        throw new Error(
+          res.error || 'Could not decrypt cloud config with this Firebase password.'
+        );
+      }
+
+      this.applyingRemoteConfig = true;
+      try {
+        this.settings = res.nextSettings;
+        if (res.rootFolderChanged) {
+          await this.syncEngine.resetForNewVaultRoot(res.nextSettings.vaultRootFolderId);
+        } else {
+          await this.syncEngine.resetChangeCursor();
+        }
+        await this.saveSettings();
+        await this.reinitializeServices();
+        this.restartPeriodicSyncTimer();
+        if (this.settings.autoSyncEnabled && this.authManager.isConfigured()) {
+          void this.syncEngine.runDeltaSync().catch(() => {});
+        }
+      } finally {
+        this.applyingRemoteConfig = false;
+      }
+      return 'restored';
+    }
+
+    // No cloud config exists yet for this Firebase user
+    await this.reconnectSignalBus();
+    if (this.authManager.isConfigured()) {
+      await this.ensureVaultRootFolderResolved().catch(() => {});
+      await this.publishSharedConfigNow(true);
+      return 'seeded';
+    }
+    return 'needs-google-auth';
+  }
+
+  getLatestPeerPluginVersion(): string | null {
+    return this.latestPeerPluginVersion;
+  }
+
+  isOutdatedAgainstPeer(): boolean {
+    return isPeerVersionNewer(this.manifest.version, this.latestPeerPluginVersion);
+  }
+
+  scheduleSharedConfigPublish(): void {
+    if (
+      this.applyingRemoteConfig ||
+      !this.settings.autoSyncConfig ||
+      !this.signalBus?.isConnected() ||
+      !this.authManager.isConfigured() ||
+      !this.settings.firebasePassword
+    ) {
       return;
     }
-    const rootId = await this.driveClient.ensureVaultRootFolder(
-      this.settings.vaultName || 'ObsidianVault'
-    );
-    this.settings.vaultRootFolderId = rootId;
-    await this.saveSettings();
+    if (this.configPublishTimer !== null) {
+      clearTimeout(this.configPublishTimer);
+    }
+    this.configPublishTimer = setTimeout(() => {
+      this.configPublishTimer = null;
+      void this.publishSharedConfigNow(true).catch(() => {});
+    }, 1500);
+  }
+
+  async publishSharedConfigNow(silent = false): Promise<void> {
+    if (this.applyingRemoteConfig) return;
+    if (!this.signalBus?.isConnected()) {
+      if (!silent) {
+        new Notice('TriSync: Sign in to your Firebase Cloud Account first to push config.');
+      }
+      return;
+    }
+    if (!this.authManager.isConfigured()) {
+      if (!silent) {
+        new Notice('TriSync: Sign in to Google Drive before pushing cloud config.');
+      }
+      return;
+    }
+    await this.ensureVaultRootFolderResolved().catch(() => {});
+    const { doc, nextVersion } = await createEncryptedConfigDocument(this.settings, {
+      pluginVersion: this.manifest.version,
+    });
+    this.settings.appliedConfigVersion = nextVersion;
+    await this.saveData(this.settings);
+    await this.signalBus.publishEncryptedConfig(doc);
+    if (!silent) {
+      new Notice('TriSync: Encrypted cloud config pushed to all devices.');
+    }
+  }
+
+  private async handleIncomingEncryptedConfig(doc: EncryptedConfigDocument): Promise<void> {
+    const res = await applyIncomingEncryptedConfig(this.settings, doc);
+    if (!res.applied) {
+      if (res.reason === 'unchanged' && doc.version > this.settings.appliedConfigVersion) {
+        this.settings.appliedConfigVersion = doc.version;
+        await this.saveData(this.settings);
+      }
+      return;
+    }
+
+    this.applyingRemoteConfig = true;
+    try {
+      this.settings = res.nextSettings;
+      if (res.rootFolderChanged) {
+        await this.syncEngine.resetForNewVaultRoot(res.nextSettings.vaultRootFolderId);
+      } else if (res.refreshTokenChanged) {
+        await this.syncEngine.resetChangeCursor();
+      }
+      await this.saveSettings();
+      await this.reinitializeServices();
+      if (res.syncIntervalChanged) {
+        this.restartPeriodicSyncTimer();
+      }
+      new Notice(`TriSync: Synced updated config from ${res.senderName}.`, 6000);
+      if (
+        (res.refreshTokenChanged || res.rootFolderChanged || res.vaultIdChanged) &&
+        this.settings.autoSyncEnabled &&
+        this.authManager.isConfigured()
+      ) {
+        void this.syncEngine.runDeltaSync().catch(() => {});
+      }
+    } finally {
+      this.applyingRemoteConfig = false;
+    }
   }
 
   async reconnectSignalBus(): Promise<void> {
+    if (this.configUnsubscribe) {
+      this.configUnsubscribe();
+      this.configUnsubscribe = null;
+    }
     if (this.signalBus) {
       this.syncEngine.attachSignalBus(null);
       await this.signalBus.disconnect();
       this.signalBus = null;
     }
 
+    const firebaseConfig = this.settings.firebaseConfig;
     if (
-      !this.settings.firebaseConfig ||
+      !firebaseConfig ||
       !this.settings.firebaseEmail ||
       !this.settings.firebasePassword ||
       !this.settings.vaultId
@@ -414,7 +618,7 @@ export default class TriSyncPlugin extends Plugin {
 
     const indexSnap = this.syncEngine.getIndexSnapshot();
     const bus = new FirestoreSignalBus({
-      firebaseConfig: this.settings.firebaseConfig,
+      firebaseConfig,
       email: this.settings.firebaseEmail,
       password: this.settings.firebasePassword,
       vaultId: this.settings.vaultId,
@@ -422,11 +626,35 @@ export default class TriSyncPlugin extends Plugin {
       forceLongPolling: this.settings.forceLongPolling,
       initialLastSeenSeq: indexSnap.lastSeenSignalSeq,
       initialLastSeenPulseId: indexSnap.lastSeenPulseId,
+      pluginVersion: this.manifest.version,
+      onPeerVersionObserved: (peerVer) => {
+        if (
+          !this.latestPeerPluginVersion ||
+          compareSemver(this.latestPeerPluginVersion, peerVer) < 0
+        ) {
+          this.latestPeerPluginVersion = peerVer;
+        }
+      },
+      onCloudConfigMissing: () => {
+        // Auto-seed encrypted cloud config once on an already-configured desktop
+        // upgrading from v1.0.1 -> v1.0.2 so existing phones never need export/import!
+        if (
+          Platform.isDesktopApp &&
+          this.settings.autoSyncConfig &&
+          this.authManager.isConfigured() &&
+          this.settings.firebasePassword
+        ) {
+          void this.publishSharedConfigNow(true).catch(() => {});
+        }
+      },
     });
 
     await bus.connect();
     this.signalBus = bus;
     this.syncEngine.attachSignalBus(bus);
+    this.configUnsubscribe = bus.subscribeConfig((cfgDoc) => {
+      void this.handleIncomingEncryptedConfig(cfgDoc);
+    });
   }
 
   async reinitializeServices(): Promise<void> {
@@ -436,6 +664,7 @@ export default class TriSyncPlugin extends Plugin {
       refreshToken: this.settings.googleRefreshToken,
       accessToken: this.settings.googleAccessToken,
       tokenExpiresAt: this.settings.googleTokenExpiresAt,
+      grantedScope: this.settings.googleGrantedScope,
     });
     const currentIndexRoot = this.syncEngine.getIndexSnapshot().vaultRootFolderId;
     if (
@@ -538,6 +767,7 @@ export default class TriSyncPlugin extends Plugin {
       refreshToken: this.settings.googleRefreshToken,
       accessToken: this.settings.googleAccessToken,
       tokenExpiresAt: this.settings.googleTokenExpiresAt,
+      grantedScope: this.settings.googleGrantedScope,
     });
   }
 }

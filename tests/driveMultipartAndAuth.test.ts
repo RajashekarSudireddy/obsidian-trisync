@@ -3,8 +3,8 @@ import {
   AuthCircuitOpenError,
   GOOGLE_DRIVE_SCOPE,
   GoogleAuthManager,
-  exportEncryptedSetupBundle,
-  importEncryptedSetupBundle,
+  decryptSharedConfigWithPassword,
+  encryptSharedConfigWithPassword,
   type HttpRequestFn,
   type HttpRequestParams,
   type HttpResponseData,
@@ -13,7 +13,7 @@ import {
   GoogleDriveClient,
   buildMultipartRelatedBody,
 } from '../src/drive/driveClient';
-import { DEFAULT_SETTINGS, type TriSyncSettings } from '../src/types';
+import type { SharedConfigPayload } from '../src/types';
 
 function makeJsonResponse(
   status: number,
@@ -285,51 +285,43 @@ describe('Google Drive multipart/related, resumable uploads, OAuth & Setup Bundl
     expect(tokenCalls).toBe(1);
   });
 
-  it('round-trips PIN-encrypted Setup Bundle with vaultRootFolderId while regenerating deviceId', async () => {
-    const macSettings: TriSyncSettings = {
-      ...DEFAULT_SETTINGS,
-      deviceId: 'mac-original-device-uuid',
-      deviceName: 'MacBook',
+  it('round-trips password-encrypted cloud config with vaultId & vaultRootFolderId while excluding deviceId', async () => {
+    const shared: SharedConfigPayload = {
       vaultId: 'shared-vault-123',
       vaultName: 'PersonalVault',
       vaultRootFolderId: 'drive-root-folder-999',
       googleClientId: 'google-client-id',
       googleClientSecret: 'google-client-secret',
       googleRefreshToken: 'google-refresh-token',
-      firebaseConfig: {
-        apiKey: 'fb-api-key',
-        projectId: 'fb-project',
-        appId: 'fb-app-id',
-      },
-      firebaseEmail: 'me@example.com',
-      firebasePassword: 'super-secret-password',
+      ignorePatterns: ['.obsidian/**', '.trash/**'],
+      maxAttachmentSizeMB: 50,
+      debounceMs: 800,
+      syncIntervalMinutes: 5,
     };
 
-    const bundle = await exportEncryptedSetupBundle(macSettings, '948271');
-    expect(bundle.startsWith('TRISYNC1:')).toBe(true);
-    // Secrets must NOT appear in plaintext inside clipboard bundle
-    expect(bundle).not.toContain('google-refresh-token');
-    expect(bundle).not.toContain('super-secret-password');
-    expect(bundle).not.toContain('mac-original-device-uuid');
+    const ciphertext = await encryptSharedConfigWithPassword(shared, 'super-secret-password');
+    expect(ciphertext.startsWith('TRISYNC_CFG2:')).toBe(true);
+    // Secrets must NOT appear in plaintext inside Firestore config document
+    expect(ciphertext).not.toContain('google-refresh-token');
+    expect(ciphertext).not.toContain('google-client-secret');
+    expect(ciphertext).not.toContain('super-secret-password');
 
-    // Wrong PIN fails decryption
-    await expect(importEncryptedSetupBundle(bundle, '000000')).rejects.toThrow(
-      /wrong PIN|corrupted/i
+    // Wrong password fails decryption
+    await expect(
+      decryptSharedConfigWithPassword(ciphertext, 'wrong-password')
+    ).rejects.toThrow(/wrong password|corrupted/i);
+
+    // Correct password decrypts shared config cleanly
+    const decrypted = await decryptSharedConfigWithPassword(
+      ciphertext,
+      'super-secret-password'
     );
 
-    // Correct PIN decrypts shared config and generates a brand-new unique deviceId!
-    const imported1 = await importEncryptedSetupBundle(bundle, '948271');
-    const imported2 = await importEncryptedSetupBundle(bundle, '948271');
-
-    expect(imported1.payload.vaultRootFolderId).toBe('drive-root-folder-999');
-    expect(imported1.payload.googleClientSecret).toBe('google-client-secret');
-    expect(imported1.payload.googleRefreshToken).toBe('google-refresh-token');
-    expect(imported1.payload.firebaseConfig?.projectId).toBe('fb-project');
-
-    expect(imported1.newDeviceId).toBeTruthy();
-    expect(imported1.newDeviceId).not.toBe('mac-original-device-uuid');
-    expect(imported2.newDeviceId).not.toBe(imported1.newDeviceId);
-    expect((imported1.payload as unknown as Record<string, unknown>).deviceId).toBeUndefined();
+    expect(decrypted.vaultId).toBe('shared-vault-123');
+    expect(decrypted.vaultRootFolderId).toBe('drive-root-folder-999');
+    expect(decrypted.googleClientSecret).toBe('google-client-secret');
+    expect(decrypted.googleRefreshToken).toBe('google-refresh-token');
+    expect((decrypted as unknown as Record<string, unknown>).deviceId).toBeUndefined();
   });
 
   it('handles 0-byte uploadResumable cleanly via Content-Range: bytes */0', async () => {

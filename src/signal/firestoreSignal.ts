@@ -9,6 +9,7 @@ import {
   initializeFirestore,
   memoryLocalCache,
   doc,
+  getDoc,
   onSnapshot,
   setDoc,
   disableNetwork,
@@ -17,10 +18,13 @@ import {
   type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
-import type {
-  FirebaseWebConfig,
-  SignalDocument,
-  SignalEntry,
+import { buildAccountConfigDocId } from '../sync/configSync';
+import {
+  compareSemver,
+  type EncryptedConfigDocument,
+  type FirebaseWebConfig,
+  type SignalDocument,
+  type SignalEntry,
 } from '../types';
 import { generateUuid } from '../utils/concurrency';
 
@@ -53,6 +57,8 @@ export interface ISignalBus {
   publishChanges(items: OutgoingSignalItem[], options?: PublishSignalOptions): Promise<void>;
   flushPendingSignals(): Promise<void>;
   subscribe(handler: (doc: SignalDocument) => void): () => void;
+  publishEncryptedConfig?(doc: EncryptedConfigDocument): Promise<void>;
+  subscribeConfig?(handler: (doc: EncryptedConfigDocument) => void): () => void;
   isConnected(): boolean;
 }
 
@@ -75,6 +81,7 @@ export class SignalBatcher {
       minIntervalMs?: number;
       ringBufferSize?: number;
       initialSeq?: number;
+      pluginVersion?: string;
       now?: () => number;
     } = {}
   ) {
@@ -199,6 +206,7 @@ export class SignalBatcher {
       seq: this.seq,
       pulseId: generateUuid(),
       sender: this.deviceId,
+      ...(this.options.pluginVersion ? { pluginVersion: this.options.pluginVersion } : {}),
       updatedAt: this.now(),
       requiresDeltaSync,
       entries: [...this.ringBuffer],
@@ -231,21 +239,106 @@ export interface FirestoreSignalBusOptions {
   forceLongPolling?: boolean;
   initialLastSeenSeq?: number;
   initialLastSeenPulseId?: string;
+  pluginVersion?: string;
+  onPeerVersionObserved?: (version: string) => void;
+  onCloudConfigMissing?: () => void;
   onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
+}
+
+function parseEncryptedConfigDoc(raw: Partial<EncryptedConfigDocument> | undefined): EncryptedConfigDocument | null {
+  if (
+    !raw ||
+    typeof raw.version !== 'number' ||
+    typeof raw.sender !== 'string' ||
+    typeof raw.ciphertext !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    version: raw.version,
+    sender: raw.sender,
+    senderName: typeof raw.senderName === 'string' ? raw.senderName : undefined,
+    pluginVersion: typeof raw.pluginVersion === 'string' ? raw.pluginVersion : undefined,
+    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+    ciphertext: raw.ciphertext,
+  };
+}
+
+/**
+ * Authenticates with Firebase Email & Password using an isolated in-memory app instance
+ * and fetches the account-level encrypted config document (`sync_signals/uid_<uid>__config`).
+ * Works on brand-new devices before `vaultId` is known.
+ */
+export async function fetchAccountEncryptedConfig(options: {
+  firebaseConfig: FirebaseWebConfig;
+  email: string;
+  password: string;
+  forceLongPolling?: boolean;
+}): Promise<{ uid: string; configDoc: EncryptedConfigDocument | null }> {
+  const { firebaseConfig, email, password, forceLongPolling } = options;
+  if (!firebaseConfig || !firebaseConfig.apiKey || !firebaseConfig.projectId) {
+    throw new Error('Firebase Web Config JSON is required. Paste it from Firebase Project Settings -> Web App.');
+  }
+  if (!email || !password) {
+    throw new Error('Firebase email and password are required.');
+  }
+
+  const appName = `trisync-bootstrap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const app = initializeApp(firebaseConfig, appName);
+  let db: Firestore | null = null;
+  try {
+    const auth = initializeAuth(app, { persistence: inMemoryPersistence });
+    const cred = await signInWithEmailAndPassword(auth, email, password);
+    const uid = cred.user.uid;
+
+    db = initializeFirestore(app, {
+      localCache: memoryLocalCache(),
+      ...(forceLongPolling
+        ? { experimentalForceLongPolling: true }
+        : { experimentalAutoDetectLongPolling: true }),
+    });
+
+    const configDocRef = doc(db, 'sync_signals', buildAccountConfigDocId(uid));
+    const snap = await getDoc(configDocRef);
+    const configDoc = snap.exists()
+      ? parseEncryptedConfigDoc(snap.data() as Partial<EncryptedConfigDocument>)
+      : null;
+
+    return { uid, configDoc };
+  } finally {
+    if (db) {
+      try {
+        await terminate(db);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      await deleteApp(app);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export class FirestoreSignalBus implements ISignalBus {
   private readonly options: FirestoreSignalBusOptions;
   private readonly listeners = new Set<(doc: SignalDocument) => void>();
+  private readonly configListeners = new Set<(doc: EncryptedConfigDocument) => void>();
   private app: FirebaseApp | null = null;
   private auth: Auth | null = null;
   private db: Firestore | null = null;
+  private userUid: string | null = null;
   private unsubscribeSnapshot: Unsubscribe | null = null;
+  private unsubscribeConfigSnapshot: Unsubscribe | null = null;
   private batcher: SignalBatcher;
   private connected = false;
   private lastSeenSeq: number;
   private lastSeenPulseId?: string;
+  private lastSeenConfigVersion = 0;
+  private latestPeerVersion: string | null = null;
   private initializedSnapshot = false;
+  private configMissingNotified = false;
 
   constructor(options: FirestoreSignalBusOptions) {
     this.options = options;
@@ -254,7 +347,10 @@ export class FirestoreSignalBus implements ISignalBus {
     this.batcher = new SignalBatcher(
       options.deviceId,
       (signalDoc) => this.writeSignalDocument(signalDoc),
-      { initialSeq: this.lastSeenSeq }
+      {
+        initialSeq: this.lastSeenSeq,
+        pluginVersion: options.pluginVersion,
+      }
     );
   }
 
@@ -262,10 +358,29 @@ export class FirestoreSignalBus implements ISignalBus {
     return this.connected;
   }
 
+  getLatestPeerVersion(): string | null {
+    return this.latestPeerVersion;
+  }
+
+  private recordPeerVersion(version?: string): void {
+    if (!version || typeof version !== 'string') return;
+    if (!this.latestPeerVersion || compareSemver(this.latestPeerVersion, version) < 0) {
+      this.latestPeerVersion = version;
+      this.options.onPeerVersionObserved?.(version);
+    }
+  }
+
   subscribe(handler: (doc: SignalDocument) => void): () => void {
     this.listeners.add(handler);
     return () => {
       this.listeners.delete(handler);
+    };
+  }
+
+  subscribeConfig(handler: (doc: EncryptedConfigDocument) => void): () => void {
+    this.configListeners.add(handler);
+    return () => {
+      this.configListeners.delete(handler);
     };
   }
 
@@ -291,7 +406,9 @@ export class FirestoreSignalBus implements ISignalBus {
       });
       this.auth = auth;
 
-      await signInWithEmailAndPassword(auth, email, password);
+      const cred = await signInWithEmailAndPassword(auth, email, password);
+      this.userUid = cred.user.uid;
+      this.configMissingNotified = false;
 
       const db = initializeFirestore(app, {
         localCache: memoryLocalCache(),
@@ -322,10 +439,15 @@ export class FirestoreSignalBus implements ISignalBus {
             seq: raw.seq,
             pulseId: typeof raw.pulseId === 'string' ? raw.pulseId : undefined,
             sender: raw.sender,
+            pluginVersion: typeof raw.pluginVersion === 'string' ? raw.pluginVersion : undefined,
             updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
             requiresDeltaSync: Boolean(raw.requiresDeltaSync),
             entries: Array.isArray(raw.entries) ? (raw.entries as SignalEntry[]) : [],
           };
+
+          if (signalDoc.sender !== this.options.deviceId && signalDoc.pluginVersion) {
+            this.recordPeerVersion(signalDoc.pluginVersion);
+          }
 
           this.batcher.observeRemoteDocument(signalDoc);
 
@@ -375,6 +497,49 @@ export class FirestoreSignalBus implements ISignalBus {
         }
       );
 
+      // Account-level encrypted config doc in the same `sync_signals` collection
+      // (`sync_signals/uid_<uid>__config` matches existing UID-locked security rules)
+      const configDocRef = doc(db, 'sync_signals', buildAccountConfigDocId(this.userUid));
+      this.unsubscribeConfigSnapshot = onSnapshot(
+        configDocRef,
+        (snapshot) => {
+          if (snapshot.metadata.fromCache) return;
+          if (!snapshot.exists()) {
+            if (!this.configMissingNotified) {
+              this.configMissingNotified = true;
+              this.options.onCloudConfigMissing?.();
+            }
+            return;
+          }
+          const cfgDoc = parseEncryptedConfigDoc(
+            snapshot.data() as Partial<EncryptedConfigDocument>
+          );
+          if (!cfgDoc) return;
+          if (cfgDoc.sender !== this.options.deviceId && cfgDoc.pluginVersion) {
+            this.recordPeerVersion(cfgDoc.pluginVersion);
+          }
+          if (cfgDoc.sender === this.options.deviceId) {
+            if (cfgDoc.version > this.lastSeenConfigVersion) {
+              this.lastSeenConfigVersion = cfgDoc.version;
+            }
+            return;
+          }
+          if (cfgDoc.version <= this.lastSeenConfigVersion) return;
+          this.lastSeenConfigVersion = cfgDoc.version;
+
+          for (const listener of this.configListeners) {
+            try {
+              listener(cfgDoc);
+            } catch (err) {
+              this.options.onLog?.('error', `Config listener error: ${String(err)}`);
+            }
+          }
+        },
+        (error) => {
+          this.options.onLog?.('warn', `Firestore config listener warning: ${error.message}`);
+        }
+      );
+
       this.connected = true;
     } catch (err) {
       await this.disconnect();
@@ -395,6 +560,17 @@ export class FirestoreSignalBus implements ISignalBus {
       }
     } catch (err) {
       this.options.onLog?.('warn', `Firestore signal write failed (Drive fallback active): ${String(err)}`);
+    }
+  }
+
+  async publishEncryptedConfig(configDoc: EncryptedConfigDocument): Promise<void> {
+    if (!this.db || !this.connected || !this.userUid) {
+      throw new Error('Firestore signal bus is not connected.');
+    }
+    const configDocRef = doc(this.db, 'sync_signals', buildAccountConfigDocId(this.userUid));
+    await setDoc(configDocRef, configDoc);
+    if (configDoc.version > this.lastSeenConfigVersion) {
+      this.lastSeenConfigVersion = configDoc.version;
     }
   }
 
@@ -437,6 +613,15 @@ export class FirestoreSignalBus implements ISignalBus {
       this.unsubscribeSnapshot = null;
     }
 
+    if (this.unsubscribeConfigSnapshot) {
+      try {
+        this.unsubscribeConfigSnapshot();
+      } catch {
+        // ignore
+      }
+      this.unsubscribeConfigSnapshot = null;
+    }
+
     if (this.db) {
       try {
         await terminate(this.db);
@@ -447,6 +632,7 @@ export class FirestoreSignalBus implements ISignalBus {
     }
 
     this.auth = null;
+    this.userUid = null;
 
     if (this.app) {
       try {

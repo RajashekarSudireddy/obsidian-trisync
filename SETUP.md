@@ -35,7 +35,7 @@ This guide walks you through setting up **Google Drive API v3 (`drive` scope)** 
 Because TriSync requests the `drive` scope (while strictly limiting sync operations to `My Drive/ObsidianSync/<VaultName>/`):
 - Files and folders created or uploaded directly into `My Drive/ObsidianSync/<VaultName>/` via Google Drive Web, Drive Mobile, Drive for Desktop, or other tools **will automatically sync** to your Obsidian vault on the next sync (or immediately when clicking **Sync Now**).
 - Native Google Workspace documents (Google Docs, Sheets, Slides, Forms, Shortcuts) cannot be downloaded as raw Markdown/binary files and are safely skipped without interrupting sync.
-- If you previously signed in with the older `drive.file` scope, add `https://www.googleapis.com/auth/drive` in Google Cloud Console and click **Re-authenticate Google Drive** in Obsidian Settings → TriSync (then re-export the Setup Bundle to mobile devices).
+- If you previously signed in with the older `drive.file` scope, add `https://www.googleapis.com/auth/drive` in Google Cloud Console and click **Re-authenticate Google Drive** on Desktop — all signed-in mobile devices receive the refreshed token automatically.
 
 ---
 
@@ -105,22 +105,19 @@ This produces `main.js` alongside `manifest.json` and `styles.css`.
    - Click **Run Full Reconcile / Initial Sync**.
      - TriSync creates `My Drive/ObsidianSync/<VaultName>/` and stores its **`vaultRootFolderId`**, uploads your vault, and verifies Firestore signaling.
 
-### 3.3 Install & Onboard on iPhone (iOS) and Android
+### 3.3 Install & Onboard on iPhone (iOS), Android, or Any New Device (Zero Export/Import!)
 
-1. Copy the same 3 files (`main.js`, `manifest.json`, `styles.css`) into `<YourMobileVault>/.obsidian/plugins/obsidian-trisync/`:
-   - **iPhone (iOS)**: Use the **Files** app (`On My iPhone → Obsidian → <Vault> → .obsidian → plugins → obsidian-trisync/`, press `Cmd+Shift+.` or enable hidden files via Working Copy / Shellfish / a-Shell if needed) or AirDrop a zipped folder and unzip inside the plugin directory.
-   - **Android**: Use your file manager (show hidden files) to copy the 3 files into `<Vault>/.obsidian/plugins/obsidian-trisync/`.
-2. Enable **TriSync** in Obsidian mobile **Settings → Community plugins**.
-3. **Transfer Credentials Securely via PIN-Encrypted Setup Bundle**:
-   - On **MacBook**: Open **Settings → TriSync → Export Setup Bundle**, enter a one-time PIN (e.g. 6+ characters), and copy the `TRISYNC1:...` encrypted string.
-     - The bundle is encrypted with **WebCrypto AES-256-GCM + PBKDF2** so raw OAuth/Firebase secrets are never exposed in iCloud Universal Clipboard or Android clipboard history.
-     - It includes `vaultRootFolderId` (preventing duplicate root folders across devices) and **excludes `deviceId`** so each mobile device generates its own unique identity.
-   - On **iPhone / Android**: Open **Settings → TriSync → Import Setup Bundle**, paste the `TRISYNC1:...` string, enter the same PIN, set **Device Name** (`iPhone` / `Android`), and tap **Sync Now**.
+1. Install **TriSync** via **BRAT** (`https://github.com/RajashekarSudireddy/obsidian-trisync`) and enable **Auto-update plugins at startup** in BRAT on Desktop, iPhone, and Android.
+2. **Sign in on iPhone / Android (or any 2nd device)**:
+   - Open **Settings → TriSync → Cloud Account Sign-In**.
+   - Paste your **Firebase Web Config JSON** (from Step 2.5), enter your **Firebase Email** and **Firebase Password**, and tap **Sign In & Sync Vault**.
+   - TriSync signs into Firebase Auth, fetches your encrypted cloud config (`sync_signals/uid_<uid>__config`, matching your existing UID-locked rule), decrypts it locally with your password via PBKDF2 + AES-256-GCM, assigns a fresh unique `deviceId`, and immediately syncs your vault.
+   - **Automatic updates forever:** Existing devices automatically receive Google Drive re-auth tokens and shared preference updates whenever you change them on Desktop — no Setup Bundles ever needed.
 
 ---
 
 ## 4. Troubleshooting
 
-- **`invalid_grant` / Auth Circuit Breaker**: TriSync automatically pauses Drive requests if Google revokes or expires a refresh token. Re-authenticate on MacBook (confirm your OAuth app is **In Production**), then re-export the Setup Bundle to mobile devices.
+- **`invalid_grant` / Auth Circuit Breaker**: TriSync automatically pauses Drive requests if Google revokes or expires a refresh token. Re-authenticate on Desktop (confirm your OAuth app is **In Production**), and paired mobile devices will receive the new token automatically.
 - **iOS Background Resume**: Switching back to Obsidian on iPhone after >15s automatically cycles the Firestore network socket and runs an immediate `changes.list` delta sync.
 - **Conflicts**: Overlapping edits or binary collisions never lose data — TriSync keeps the canonical file intact and writes `<Name> (conflict <Device> YYYY-MM-DD HHmmss).<ext>` (Android-safe filename with no colons). Open **TriSync: Show Activity & Conflicts** from the command palette to inspect and click directly into any conflict file.
