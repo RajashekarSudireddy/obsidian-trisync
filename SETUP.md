@@ -4,6 +4,73 @@ This guide walks you through setting up **Google Drive API v3 (`drive` scope)** 
 
 ---
 
+## ADHD Version (Quick-Scan Checklist)
+
+> Want the full explanations and details? Skip down to [Section 1](#1-google-cloud-project--drive-api-v3).
+
+### The 10-Second Mental Model
+You're wiring **TriSync** to two free Google services (no credit card):
+- **Google Drive** = stores your actual `.md` notes & files
+- **Firebase (Spark Free)** = instant ~1–2s sync pings + 1-step phone login
+
+**~15 mins once → works across Mac, PC, iPhone & Android forever.**
+
+### 1. Google Drive (The Storage)
+Open [Google Cloud Console](https://console.cloud.google.com/):
+- [ ] **Create a project** (e.g. `my-obsidian-trisync`).
+- [ ] Go to **APIs & Services → Library** → search **Google Drive API** → **Enable**.
+- [ ] Open **OAuth consent screen** (or **Google Auth Platform**):
+  - Choose **External**, add an app name + your email.
+  - Add scope: `https://www.googleapis.com/auth/drive`
+  - Go to **Audience → Publish App** (*In Production*).
+  > **Don't skip Publish App!** Leaving it in *Testing* breaks your login every 7 days.
+- [ ] Go to **Credentials → Create Credentials → OAuth client ID** → choose **Desktop app**.
+- [ ] Copy & save your **Client ID** and **Client Secret**.
+
+### 2. Firebase (Fast Sync + Easy Phone Login)
+Open [Firebase Console](https://console.firebase.google.com/) (stay on the **Spark Free** plan):
+- [ ] **Create or link a project**.
+- [ ] **Build → Firestore Database → Create database** → **Production mode** + closest region.
+- [ ] **Build → Authentication → Sign-in method** → enable **Email/Password**.
+- [ ] **Authentication → Users → Add user** → create **one** personal email + password, then **copy its User UID**.
+- [ ] **Authentication → Settings → User actions** → **uncheck** *"Enable create (sign-up)"* *(locks everyone else out)*.
+- [ ] **Firestore Database → Rules** → paste the snippet below (swap in your copied UID) → **Publish**:
+  ```javascript
+  rules_version = '2';
+  service cloud.firestore {
+    match /databases/{database}/documents {
+      match /sync_signals/{vaultId} {
+        allow read, write: if request.auth != null
+          && request.auth.uid == "YOUR_UID";
+      }
+    }
+  }
+  ```
+- [ ] **Project Settings (gear icon) → Your apps → Add Web App (`</>`)** → **copy the Firebase Config JSON**.
+
+### 3. Main Computer (Desktop)
+Open Obsidian on your Mac/PC:
+- [ ] **Settings → Community plugins → Browse** → install & enable **BRAT**.
+- [ ] **BRAT Settings → Add Beta plugin** → paste `https://github.com/RajashekarSudireddy/obsidian-trisync` → **Add Plugin**.
+- [ ] Enable **TriSync** in **Community plugins** *(turn on BRAT auto-update too)*.
+- [ ] Open **Settings → TriSync**:
+  - Set **Device Name** (e.g. `MacBook`) & **Vault Name** (e.g. `MainVault`).
+  - Paste Google **Client ID** + **Client Secret** → click **Sign in with Google** *(on "App isn't verified", click **Advanced → Continue** — normal for your own private app)*.
+  - Paste **Firebase Web Config JSON**, **Email**, and **Password**.
+  - Click **Run Full Reconcile / Initial Sync**.
+
+**Checkpoint:** Your vault is now live in `My Drive/ObsidianSync/<VaultName>/`.
+
+### 4. Phone / Any Other Device (~60 Seconds)
+On iPhone, Android, or a 2nd computer:
+- [ ] Install **BRAT** in Obsidian → add the same GitHub URL → enable **TriSync**.
+- [ ] Open **Settings → TriSync → Cloud Account Sign-In**.
+- [ ] Paste **Firebase Web Config JSON** + enter **Firebase Email & Password** → tap **Sign In & Sync Vault**.
+
+**Done!** It automatically pulls your encrypted Google Drive login — no Google OAuth steps needed on mobile.
+
+---
+
 ## 1. Google Cloud Project & Drive API v3
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/) and create a personal project (e.g. `my-obsidian-trisync`).
