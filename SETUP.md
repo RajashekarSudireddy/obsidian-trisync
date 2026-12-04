@@ -8,12 +8,21 @@ This guide walks you through setting up **Google Drive API v3 (`drive` scope)** 
 
 > Want the full explanations and details? Skip down to [Section 1](#1-google-cloud-project--drive-api-v3).
 
-### The 10-Second Mental Model
+### ⚡ Fastest Path: 1-Command Setup (~45 Seconds)
+If you have Node 22+ on your computer:
+```bash
+npm run setup
+```
+- **With `gcloud` + `firebase` CLIs installed:** auto-creates your GCP/Firebase project, enables Drive + Firestore APIs, creates your 1 user, locks sign-ups, deploys UID-locked Firestore rules, and prints a **1-line `TRISYNC_SETUP:...` token** (or writes `data.json` straight into your vault!).
+- **Without CLIs:** runs a fast guided mode that opens the exact console URLs, accepts raw Firebase JS snippets (no manual JSON formatting), and prints the same **1-line `TRISYNC_SETUP:...` token**.
+- **In Obsidian:** paste that single token into the **first box** in **Settings → TriSync**, type your password, click **Sign in with Google**, and click **Sign In & Sync Vault**. Done!
+
+### The 10-Second Mental Model (Manual Path)
 You're wiring **TriSync** to two free Google services (no credit card):
 - **Google Drive** = stores your actual `.md` notes & files
 - **Firebase (Spark Free)** = instant ~1–2s sync pings + 1-step phone login
 
-**~15 mins once → works across Mac, PC, iPhone & Android forever.**
+**Tip:** You can paste the raw `const firebaseConfig = { ... };` JS snippet straight from Firebase Console into TriSync Settings — no manual JSON editing required.
 
 ### 1. Google Drive (The Storage)
 Open [Google Cloud Console](https://console.cloud.google.com/):

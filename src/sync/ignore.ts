@@ -1,62 +1,26 @@
-/**
- * Cross-platform path normalization (Unicode NFC), case-folding for APFS,
- * Android-safe filename sanitization, and glob-based ignore matching.
- */
+/** Path normalization (NFC), APFS case-folding, Android-safe naming, MIME & glob ignore matching. */
 
 const TEXT_EXTENSIONS = new Set([
-  '.md',
-  '.markdown',
-  '.canvas',
-  '.txt',
-  '.json',
-  '.css',
-  '.js',
-  '.mjs',
-  '.cjs',
-  '.ts',
-  '.tsx',
-  '.jsx',
-  '.html',
-  '.htm',
-  '.xml',
-  '.yaml',
-  '.yml',
-  '.csv',
-  '.tsv',
-  '.svg',
-  '.tex',
-  '.bib',
-  '.org',
-  '.ini',
-  '.toml',
-  '.conf',
-  '.sh',
-  '.py',
+  '.md', '.markdown', '.canvas', '.txt', '.json', '.css', '.js', '.mjs', '.cjs',
+  '.ts', '.tsx', '.jsx', '.html', '.htm', '.xml', '.yaml', '.yml', '.csv',
+  '.tsv', '.svg', '.tex', '.bib', '.org', '.ini', '.toml', '.conf', '.sh', '.py',
 ]);
-
 const JSON_EXTENSIONS = new Set(['.canvas', '.json']);
-
-// Android/Windows forbidden path characters: : * ? " < > | \ / and ASCII control chars
+const MIME_BY_EXT: Record<string, string> = {
+  '.md': 'text/markdown', '.markdown': 'text/markdown',
+  '.canvas': 'application/json', '.json': 'application/json',
+  '.txt': 'text/plain', '.css': 'text/css', '.html': 'text/html', '.htm': 'text/html',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf',
+  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.mp4': 'video/mp4',
+};
 // eslint-disable-next-line no-control-regex
 const FORBIDDEN_FILENAME_CHARS = /[:*?"<>|\\/\\\x00-\x1f]/g;
 
-/**
- * Normalizes a vault-relative path to forward slashes, NFC Unicode,
- * with no leading/trailing slashes or duplicate separators.
- */
 export function normalizePath(rawPath: string): string {
-  const unified = rawPath
-    .normalize('NFC')
-    .replace(/\\/g, '/')
-    .replace(/\/+/g, '/')
-    .replace(/^\/+/, '')
-    .replace(/\/+$/, '');
-  return unified;
+  return rawPath.normalize('NFC').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/+|\/+$/g, '');
 }
 
-/**
- * Case-folded NFC path for APFS (macOS/iOS) case-insensitive comparison.
- */
 export function foldPath(rawPath: string): string {
   return normalizePath(rawPath).toLowerCase();
 }
@@ -74,184 +38,78 @@ export function basename(rawPath: string): string {
 }
 
 export function joinPath(...parts: string[]): string {
-  return normalizePath(parts.filter((p) => p.length > 0).join('/'));
+  return normalizePath(parts.filter(Boolean).join('/'));
 }
 
 export function splitExt(fileName: string): { stem: string; ext: string } {
   const dot = fileName.lastIndexOf('.');
-  if (dot <= 0) {
-    return { stem: fileName, ext: '' };
-  }
-  return {
-    stem: fileName.slice(0, dot),
-    ext: fileName.slice(dot),
-  };
+  return dot <= 0 ? { stem: fileName, ext: '' } : { stem: fileName.slice(0, dot), ext: fileName.slice(dot) };
 }
 
 export function isTextSyncPath(rawPath: string): boolean {
-  const { ext } = splitExt(basename(rawPath));
-  return TEXT_EXTENSIONS.has(ext.toLowerCase());
+  return TEXT_EXTENSIONS.has(splitExt(basename(rawPath)).ext.toLowerCase());
 }
 
 export function isJsonPath(rawPath: string): boolean {
-  const { ext } = splitExt(basename(rawPath));
-  return JSON_EXTENSIONS.has(ext.toLowerCase());
+  return JSON_EXTENSIONS.has(splitExt(basename(rawPath)).ext.toLowerCase());
 }
 
 export function guessMimeType(rawPath: string): string {
-  const { ext } = splitExt(basename(rawPath));
-  switch (ext.toLowerCase()) {
-    case '.md':
-    case '.markdown':
-      return 'text/markdown';
-    case '.canvas':
-    case '.json':
-      return 'application/json';
-    case '.txt':
-      return 'text/plain';
-    case '.css':
-      return 'text/css';
-    case '.html':
-    case '.htm':
-      return 'text/html';
-    case '.svg':
-      return 'image/svg+xml';
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.gif':
-      return 'image/gif';
-    case '.webp':
-      return 'image/webp';
-    case '.pdf':
-      return 'application/pdf';
-    case '.mp3':
-      return 'audio/mpeg';
-    case '.m4a':
-      return 'audio/mp4';
-    case '.wav':
-      return 'audio/wav';
-    case '.mp4':
-      return 'video/mp4';
-    default:
-      return isTextSyncPath(rawPath) ? 'text/plain' : 'application/octet-stream';
-  }
+  const ext = splitExt(basename(rawPath)).ext.toLowerCase();
+  return MIME_BY_EXT[ext] ?? (TEXT_EXTENSIONS.has(ext) ? 'text/plain' : 'application/octet-stream');
 }
 
-/**
- * Sanitizes a single filename segment so it is strictly safe on Android,
- * iOS, macOS, and Windows (ZERO `: * ? " < > | \ /` characters).
- */
 export function sanitizePathSegment(raw: string, fallback = 'device'): string {
   const cleaned = raw
     .normalize('NFC')
     .replace(FORBIDDEN_FILENAME_CHARS, '-')
     .replace(/\s+/g, ' ')
-    .replace(/^[.\s]+/, '')
-    .replace(/[.\s]+$/, '');
+    .replace(/^[.\s]+|[.\s]+$/g, '');
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
-/**
- * Formats timestamp as Android-safe `YYYY-MM-DD HHmmss` (ZERO colons).
- */
 export function formatConflictTimestamp(date: Date = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, '0');
-  const y = date.getUTCFullYear();
-  const m = pad(date.getUTCMonth() + 1);
-  const d = pad(date.getUTCDate());
-  const hh = pad(date.getUTCHours());
-  const mm = pad(date.getUTCMinutes());
-  const ss = pad(date.getUTCSeconds());
-  return `${y}-${m}-${d} ${hh}${mm}${ss}`;
+  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} ${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`;
 }
 
-/**
- * Builds an Android/iOS/macOS-safe conflict copy path:
- * `<dir>/<Name> (conflict <SafeDevice> YYYY-MM-DD HHmmss)<ext>`
- */
-export function buildConflictPath(
-  originalPath: string,
-  deviceName: string,
-  date: Date = new Date()
-): string {
+function buildTaggedPath(originalPath: string, tag: string): string {
   const norm = normalizePath(originalPath);
   const dir = dirname(norm);
-  const base = basename(norm);
-  const { stem, ext } = splitExt(base);
-  const safeDevice = sanitizePathSegment(deviceName, 'Device');
-  const ts = formatConflictTimestamp(date);
+  const { stem, ext } = splitExt(basename(norm));
   const safeStem = sanitizePathSegment(stem, 'Untitled');
   const safeExt = ext ? '.' + sanitizePathSegment(ext.slice(1), 'bin') : '';
-  const fileName = `${safeStem} (conflict ${safeDevice} ${ts})${safeExt}`;
+  const fileName = `${safeStem} (${tag})${safeExt}`;
   return dir ? `${dir}/${fileName}` : fileName;
 }
 
-/**
- * Builds a deterministic case-collision disambiguation path for APFS:
- * `<dir>/<Name> (case-conflict <shortId>)<ext>`
- */
+export function buildConflictPath(originalPath: string, deviceName: string, date: Date = new Date()): string {
+  return buildTaggedPath(originalPath, `conflict ${sanitizePathSegment(deviceName, 'Device')} ${formatConflictTimestamp(date)}`);
+}
+
 export function buildCaseConflictPath(originalPath: string, driveId: string): string {
-  const norm = normalizePath(originalPath);
-  const dir = dirname(norm);
-  const base = basename(norm);
-  const { stem, ext } = splitExt(base);
-  const shortId = sanitizePathSegment(driveId.slice(0, 6), 'id');
-  const safeStem = sanitizePathSegment(stem, 'Untitled');
-  const safeExt = ext ? '.' + sanitizePathSegment(ext.slice(1), 'bin') : '';
-  const fileName = `${safeStem} (case-conflict ${shortId})${safeExt}`;
-  return dir ? `${dir}/${fileName}` : fileName;
+  return buildTaggedPath(originalPath, `case-conflict ${sanitizePathSegment(driveId.slice(0, 6), 'id')}`);
 }
 
 export function isConflictPath(rawPath: string): boolean {
-  const name = basename(rawPath);
-  return /\(conflict [^)]+\)/.test(name) || /\(case-conflict [^)]+\)/.test(name);
+  return /\((?:case-)?conflict [^)]+\)/.test(basename(rawPath));
 }
 
-/**
- * Compiles a glob pattern into a RegExp matching NFC-normalized relative paths.
- * Supports `**` (any depth including zero segments), `*` (single segment), `?` (single non-slash char).
- */
 function globToRegExp(rawPattern: string): RegExp {
-  const pattern = normalizePath(rawPattern.trim());
-  let regexStr = '^';
-  let i = 0;
-  while (i < pattern.length) {
-    const ch = pattern[i];
-    if (ch === '*') {
-      if (pattern[i + 1] === '*') {
-        if (pattern[i + 2] === '/') {
-          // `**/` matches zero or more directories
-          regexStr += '(?:.*/)?';
-          i += 3;
-          continue;
-        }
-        // trailing `**` or `**foo`
-        regexStr += '.*';
-        i += 2;
-        continue;
-      }
-      regexStr += '[^/]*';
-      i += 1;
-      continue;
-    }
-    if (ch === '?') {
-      regexStr += '[^/]';
-      i += 1;
-      continue;
-    }
-    // Escape regex special characters
-    regexStr += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-    i += 1;
+  const p = normalizePath(rawPattern.trim());
+  let out = '^';
+  for (let i = 0; i < p.length; ) {
+    if (p.startsWith('**/', i)) { out += '(?:.*/)?'; i += 3; }
+    else if (p.startsWith('**', i)) { out += '.*'; i += 2; }
+    else if (p[i] === '*') { out += '[^/]*'; i += 1; }
+    else if (p[i] === '?') { out += '[^/]'; i += 1; }
+    else { out += p[i].replace(/[.+^${}()|[\]\\]/g, '\\$&'); i += 1; }
   }
-  regexStr += '$';
-  return new RegExp(regexStr);
+  return new RegExp(out + '$');
 }
 
 export class IgnoreMatcher {
-  private readonly matchers: Array<{ raw: string; regex: RegExp; dirPrefix?: string }> = [];
+  private readonly matchers: Array<{ regex: RegExp; dirPrefix?: string }> = [];
 
   constructor(patterns: readonly string[]) {
     for (const raw of patterns) {
@@ -259,55 +117,33 @@ export class IgnoreMatcher {
       if (!trimmed || trimmed.startsWith('#')) continue;
       const norm = normalizePath(trimmed);
       if (!norm) continue;
-
-      const entry: { raw: string; regex: RegExp; dirPrefix?: string } = {
-        raw: norm,
+      this.matchers.push({
         regex: globToRegExp(norm),
-      };
-
-      // If pattern is `foo/**`, also match the directory `foo` itself
-      if (norm.endsWith('/**')) {
-        entry.dirPrefix = norm.slice(0, -3);
-      }
-
-      this.matchers.push(entry);
+        dirPrefix: norm.endsWith('/**') ? norm.slice(0, -3) : undefined,
+      });
     }
   }
 
   isIgnored(rawPath: string): boolean {
     const norm = normalizePath(rawPath);
     if (!norm) return false;
-
-    for (const m of this.matchers) {
-      if (m.dirPrefix !== undefined && (norm === m.dirPrefix || norm.startsWith(m.dirPrefix + '/'))) {
-        return true;
-      }
-      if (m.regex.test(norm)) {
-        return true;
-      }
-    }
-    return false;
+    return this.matchers.some(
+      (m) => (m.dirPrefix !== undefined && (norm === m.dirPrefix || norm.startsWith(m.dirPrefix + '/'))) || m.regex.test(norm)
+    );
   }
 }
 
-/**
- * Helper to look up a path in a map with exact NFC match first, then case-folded fallback.
- */
 export function findInPathMap<T>(
   map: Record<string, T>,
   rawPath: string,
   caseInsensitive: boolean
 ): { key: string; value: T } | null {
   const nfc = normalizePath(rawPath);
-  if (Object.prototype.hasOwnProperty.call(map, nfc)) {
-    return { key: nfc, value: map[nfc] };
-  }
+  if (Object.prototype.hasOwnProperty.call(map, nfc)) return { key: nfc, value: map[nfc] };
   if (caseInsensitive) {
     const folded = foldPath(nfc);
     for (const key of Object.keys(map)) {
-      if (foldPath(key) === folded) {
-        return { key, value: map[key] };
-      }
+      if (foldPath(key) === folded) return { key, value: map[key] };
     }
   }
   return null;

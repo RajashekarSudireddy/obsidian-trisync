@@ -8,10 +8,13 @@ import {
   type HttpRequestFn,
 } from '../src/auth/googleAuth';
 import {
+  QUICK_SETUP_PREFIX,
   applyIncomingEncryptedConfig,
   buildAccountConfigDocId,
   createEncryptedConfigDocument,
   isPeerVersionNewer,
+  parseFirebaseConfigInput,
+  parseQuickSetupToken,
 } from '../src/sync/configSync';
 import { DEFAULT_SETTINGS, compareSemver, type TriSyncSettings } from '../src/types';
 
@@ -252,5 +255,51 @@ describe('Zero-bundle cloud sign-in, OAuth scope detection & encrypted config sy
     expect(isPeerVersionNewer('1.0.2', '1.0.2')).toBe(false);
     expect(isPeerVersionNewer('1.0.2', '1.0.1')).toBe(false);
     expect(isPeerVersionNewer('1.0.2', null)).toBe(false);
+  });
+
+  it('parses raw Firebase Console JS snippets, strict JSON, and 1-line TRISYNC_SETUP tokens', () => {
+    const jsSnippet = `
+      const firebaseConfig = {
+        apiKey: 'AIzaSyTest123',
+        authDomain: 'my-proj.firebaseapp.com',
+        projectId: 'my-proj',
+        appId: '1:123:web:abc',
+      };
+    `;
+    const parsedJs = parseFirebaseConfigInput(jsSnippet);
+    expect(parsedJs).toEqual({
+      apiKey: 'AIzaSyTest123',
+      authDomain: 'my-proj.firebaseapp.com',
+      projectId: 'my-proj',
+      appId: '1:123:web:abc',
+    });
+
+    const parsedJson = parseFirebaseConfigInput(JSON.stringify(parsedJs));
+    expect(parsedJson).toEqual(parsedJs);
+    expect(parseFirebaseConfigInput('{ "apiKey": "only" }')).toBeNull();
+
+    const token =
+      QUICK_SETUP_PREFIX +
+      Buffer.from(
+        JSON.stringify({
+          firebaseConfig: parsedJs,
+          firebaseEmail: 'me@example.com',
+          vaultName: 'BrainVault',
+          googleClientId: 'cid-123',
+          googleClientSecret: 'csec-456',
+        }),
+        'utf8'
+      ).toString('base64');
+
+    const bundle = parseQuickSetupToken(token);
+    expect(bundle).toEqual({
+      firebaseConfig: parsedJs,
+      firebaseEmail: 'me@example.com',
+      vaultName: 'BrainVault',
+      googleClientId: 'cid-123',
+      googleClientSecret: 'csec-456',
+    });
+    expect(parseQuickSetupToken('TRISYNC_SETUP:not-valid-base64!!!')).toBeNull();
+    expect(parseQuickSetupToken('other-prefix')).toBeNull();
   });
 });

@@ -7,6 +7,8 @@ export interface FirebaseWebConfig {
   appId: string;
 }
 
+export const DEFAULT_IGNORE_PATTERNS = ['.obsidian/**', '.trash/**', '**/.DS_Store', '**/Thumbs.db'];
+
 export interface TriSyncSettings {
   deviceId: string;
   deviceName: string;
@@ -33,43 +35,27 @@ export interface TriSyncSettings {
   debugLogging: boolean;
 }
 
-export const DEFAULT_IGNORE_PATTERNS = [
-  '.obsidian/**',
-  '.trash/**',
-  '**/.DS_Store',
-  '**/Thumbs.db',
-];
-
 export const DEFAULT_SETTINGS: TriSyncSettings = {
-  deviceId: '',
-  deviceName: 'My Device',
-  vaultId: '',
-  vaultName: 'ObsidianVault',
-  vaultRootFolderId: '',
-  googleClientId: '',
-  googleClientSecret: '',
-  googleRefreshToken: '',
-  googleAccessToken: '',
-  googleTokenExpiresAt: 0,
-  googleGrantedScope: '',
-  appliedConfigVersion: 0,
-  autoSyncConfig: true,
-  firebaseConfig: null,
-  firebaseEmail: '',
-  firebasePassword: '',
-  forceLongPolling: false,
-  debounceMs: 800,
-  maxAttachmentSizeMB: 50,
-  ignorePatterns: [...DEFAULT_IGNORE_PATTERNS],
-  autoSyncEnabled: true,
-  syncIntervalMinutes: 5,
-  debugLogging: false,
+  deviceId: '', deviceName: 'My Device', vaultId: '', vaultName: 'ObsidianVault', vaultRootFolderId: '',
+  googleClientId: '', googleClientSecret: '', googleRefreshToken: '', googleAccessToken: '',
+  googleTokenExpiresAt: 0, googleGrantedScope: '', appliedConfigVersion: 0, autoSyncConfig: true,
+  firebaseConfig: null, firebaseEmail: '', firebasePassword: '', forceLongPolling: false,
+  debounceMs: 800, maxAttachmentSizeMB: 50, ignorePatterns: [...DEFAULT_IGNORE_PATTERNS],
+  autoSyncEnabled: true, syncIntervalMinutes: 5, debugLogging: false,
 };
+
+export type SharedConfigPayload = Pick<
+  TriSyncSettings,
+  | 'vaultId' | 'vaultName' | 'vaultRootFolderId'
+  | 'googleClientId' | 'googleClientSecret' | 'googleRefreshToken'
+  | 'ignorePatterns' | 'maxAttachmentSizeMB' | 'debounceMs' | 'syncIntervalMinutes'
+>;
 
 export interface FileIndexEntry {
   driveId: string;
   md5: string;
   mtime: number;
+  localMtime?: number;
   size: number;
   isText: boolean;
   prevMd5?: string;
@@ -78,24 +64,8 @@ export interface FileIndexEntry {
 }
 
 export type PendingOpKind = 'upsert' | 'delete' | 'rename' | 'folder-rename';
-
-export interface PendingOperation {
-  id: string;
-  kind: PendingOpKind;
-  path: string;
-  oldPath?: string;
-  driveId?: string;
-  baseMd5?: string;
-  createdAt: number;
-}
-
-export interface DirtyRenameRecord {
-  oldPath: string;
-  newPath: string;
-  driveId: string;
-  isFolder: boolean;
-  startedAt: number;
-}
+export interface PendingOperation { id: string; kind: PendingOpKind; path: string; oldPath?: string; driveId?: string; baseMd5?: string; createdAt: number; }
+export interface DirtyRenameRecord { oldPath: string; newPath: string; driveId: string; isFolder: boolean; startedAt: number; }
 
 export interface SyncIndex {
   version: number;
@@ -111,119 +81,34 @@ export interface SyncIndex {
 
 export function createEmptySyncIndex(vaultRootFolderId: string | null = null): SyncIndex {
   return {
-    version: 1,
-    startPageToken: null,
-    vaultRootFolderId,
+    version: 1, startPageToken: null, vaultRootFolderId,
     folderMap: vaultRootFolderId ? { '': vaultRootFolderId } : {},
-    files: {},
-    pendingOps: [],
-    dirtyRenames: [],
-    lastSeenSignalSeq: 0,
-    lastSeenPulseId: undefined,
+    files: {}, pendingOps: [], dirtyRenames: [], lastSeenSignalSeq: 0, lastSeenPulseId: undefined,
   };
 }
 
 export interface DriveFileMetadata {
-  id: string;
-  name: string;
-  mimeType: string;
-  parents?: string[];
-  md5Checksum?: string;
-  size?: string;
-  trashed?: boolean;
-  createdTime?: string;
-  modifiedTime?: string;
+  id: string; name: string; mimeType: string; parents?: string[]; md5Checksum?: string;
+  size?: string; trashed?: boolean; createdTime?: string; modifiedTime?: string;
   appProperties?: Record<string, string>;
 }
+export interface DriveChange { fileId: string; removed?: boolean; file?: DriveFileMetadata; }
+export interface DriveChangesPage { changes: DriveChange[]; nextPageToken?: string; newStartPageToken?: string; }
+export interface SignalEntry { seq: number; id: string; path: string; md5?: string; parentMd5?: string; trashed?: boolean; isFolder?: boolean; oldPath?: string; }
+export interface SignalDocument { seq: number; pulseId?: string; sender: string; pluginVersion?: string; updatedAt: number; requiresDeltaSync?: boolean; entries: SignalEntry[]; }
+export interface EncryptedConfigDocument { version: number; sender: string; senderName?: string; pluginVersion?: string; updatedAt: number; ciphertext: string; }
 
-export interface DriveChange {
-  fileId: string;
-  removed?: boolean;
-  file?: DriveFileMetadata;
-}
-
-export interface DriveChangesPage {
-  changes: DriveChange[];
-  nextPageToken?: string;
-  newStartPageToken?: string;
-}
-
-export interface SignalEntry {
-  seq: number;
-  id: string;
-  path: string;
-  md5?: string;
-  parentMd5?: string;
-  trashed?: boolean;
-  isFolder?: boolean;
-  oldPath?: string;
-}
-
-export interface SignalDocument {
-  seq: number;
-  pulseId?: string;
-  sender: string;
-  pluginVersion?: string;
-  updatedAt: number;
-  requiresDeltaSync?: boolean;
-  entries: SignalEntry[];
-}
-
-export interface SharedConfigPayload {
-  vaultId: string;
-  vaultName: string;
-  vaultRootFolderId: string;
-  googleClientId: string;
-  googleClientSecret: string;
-  googleRefreshToken: string;
-  ignorePatterns: string[];
-  maxAttachmentSizeMB: number;
-  debounceMs: number;
-  syncIntervalMinutes: number;
-}
-
-export interface EncryptedConfigDocument {
-  version: number;
-  sender: string;
-  senderName?: string;
-  pluginVersion?: string;
-  updatedAt: number;
-  ciphertext: string;
-}
-
-export type SyncStatusState =
-  | 'idle'
-  | 'syncing'
-  | 'offline'
-  | 'auth-error'
-  | 'paused';
-
-export interface SyncActivityEntry {
-  timestamp: number;
-  level: 'info' | 'warn' | 'error' | 'conflict';
-  action: string;
-  path?: string;
-  detail: string;
-  durationMs?: number;
-}
-
-export interface ConflictRecord {
-  timestamp: number;
-  canonicalPath: string;
-  conflictPath: string;
-  reason: string;
-}
+export type SyncStatusState = 'idle' | 'syncing' | 'offline' | 'auth-error' | 'paused';
+export interface SyncActivityEntry { timestamp: number; level: 'info' | 'warn' | 'error' | 'conflict'; action: string; path?: string; detail: string; durationMs?: number; }
+export interface ConflictRecord { timestamp: number; canonicalPath: string; conflictPath: string; reason: string; }
 
 export function compareSemver(a: string, b: string): number {
-  const parse = (v: string): [number, number, number] | null => {
-    const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v.trim());
-    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-  };
-  const pa = parse(a);
-  const pb = parse(b);
-  if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  const mA = /^v?(\d+)\.(\d+)\.(\d+)/.exec(a.trim());
+  const mB = /^v?(\d+)\.(\d+)\.(\d+)/.exec(b.trim());
+  if (!mA || !mB) return 0;
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(mA[i]) - Number(mB[i]);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
   }
   return 0;
 }

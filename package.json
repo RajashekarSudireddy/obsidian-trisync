@@ -10,6 +10,7 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "dev:install": "node scripts/deploy-local.mjs",
+    "setup": "node scripts/setup.mjs",
     "release": "node scripts/release.mjs"
   },
   "keywords": [

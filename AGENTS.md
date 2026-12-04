@@ -11,6 +11,7 @@ Run these commands from the repository root (`obsidian-trisync/`) after code cha
 - **Production bundle check:** `npm run build` (`tsc --noEmit && node esbuild.config.mjs production`)
 - **Watch build (local dev):** `npm run dev` (`node esbuild.config.mjs`)
 - **Local vault deploy:** `npm run dev:install` (`node scripts/deploy-local.mjs`, reads `OBSIDIAN_VAULT_PATH` from `.env.local` or CLI arg)
+- **One-command cloud setup:** `npm run setup` (`node scripts/setup.mjs`, auto-provisions GCP + Firebase via CLIs or guided mode and outputs a 1-paste `TRISYNC_SETUP:` token)
 - **Automated release:** `npm run release -- <patch|minor|major|X.Y.Z> [--dry-run] [--no-push]` (`node scripts/release.mjs`)
 
 `main.js` is a generated, gitignored bundle (listed in [`.gitignore`](.gitignore)) built by [`esbuild.config.mjs`](esbuild.config.mjs) and published by [`.github/workflows/release.yml`](.github/workflows/release.yml) on Git tag push alongside [`manifest.json`](manifest.json) and [`styles.css`](styles.css). Never hand-edit `main.js`.
@@ -44,7 +45,7 @@ Load deeper docs only when your task crosses their boundary:
 | [`src/ui/settingsTab.ts`](src/ui/settingsTab.ts) | Obsidian Settings tab with Email + Password Cloud Account Sign-In, OAuth scope/version banners, and Drive poll interval controls |
 | [`src/ui/activityModal.ts`](src/ui/activityModal.ts) | Live Sync Activity and clickable Conflicts modal |
 | [`tests/`](tests/) | Vitest unit, cloud-config sync, and 3-device chaos/race test suites (Node environment, zero live network) |
-| [`scripts/`](scripts/) | Node release automation ([`release.mjs`](scripts/release.mjs)) and local vault install helper ([`deploy-local.mjs`](scripts/deploy-local.mjs)) |
+| [`scripts/`](scripts/) | Node setup wizard ([`setup.mjs`](scripts/setup.mjs)), release automation ([`release.mjs`](scripts/release.mjs)), and local vault install helper ([`deploy-local.mjs`](scripts/deploy-local.mjs)) |
 | [`docs/`](docs/) | Self-contained HTML/SVG system architecture and sync-flow diagrams |
 
 ## Non-Obvious Invariants & Traps

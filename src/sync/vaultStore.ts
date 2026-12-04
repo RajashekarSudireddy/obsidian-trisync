@@ -1,22 +1,9 @@
 import type { App, TAbstractFile, TFile, TFolder } from 'obsidian';
 import { createEmptySyncIndex, type SyncIndex } from '../types';
-import { dirname, foldPath, normalizePath } from './ignore';
-
-/**
- * Vault storage abstraction + Obsidian implementation.
- *
- * Safeguards:
- * - Zero runtime `obsidian` imports (uses `import type` + structural checks) so Vitest runs natively.
- * - Uses `app.vault.process` for existing text files to preserve CM6 cursor & scroll position.
- * - Flushes dirty open `MarkdownView` (`await view.save()`) before reading local Markdown content.
- * - Always calls `app.vault.trash(file, false)` (`.trash/` — mobile safe on iOS/Android).
- * - NFC/NFD fallback lookup around `vault.getAbstractFileByPath` (handles macOS Finder NFD filenames).
- * - Persists `sync-index.json` and `bases/<driveId>.txt` (+ `<driveId>.prev.txt`) in
- *   `.obsidian/plugins/obsidian-trisync/` via `vault.adapter` (immune to iOS IndexedDB eviction).
- */
+import { dirname, foldPath, isTextSyncPath, normalizePath } from './ignore';
 
 export interface VaultFileInfo {
-  path: string; // NFC normalized
+  path: string;
   rawPath: string;
   mtime: number;
   size: number;
@@ -38,8 +25,6 @@ export interface IVaultAdapter {
   removeEmptyFolder(folderPath: string): Promise<void>;
   isActiveEditorFile(path: string): boolean;
   getLastActiveEditTime(path: string): number;
-
-  // Private plugin state storage (.obsidian/plugins/obsidian-trisync/)
   loadIndex(): Promise<SyncIndex>;
   saveIndex(index: SyncIndex): Promise<void>;
   readBase(driveId: string): Promise<string | null>;
@@ -50,23 +35,11 @@ export interface IVaultAdapter {
   deletePrevBase(driveId: string): Promise<void>;
 }
 
-function isTFile(file: TAbstractFile | null | undefined): file is TFile {
-  return Boolean(file && typeof (file as TFile).extension === 'string');
-}
+const isTFile = (f: TAbstractFile | null | undefined): f is TFile => Boolean(f && typeof (f as TFile).extension === 'string');
+const isTFolder = (f: TAbstractFile | null | undefined): f is TFolder => Boolean(f && Array.isArray((f as TFolder).children));
+const sanitizeBaseId = (driveId: string) => driveId.replace(/[^a-zA-Z0-9_-]/g, '_');
 
-function isTFolder(file: TAbstractFile | null | undefined): file is TFolder {
-  return Boolean(file && Array.isArray((file as TFolder).children));
-}
-
-function sanitizeBaseId(driveId: string): string {
-  return driveId.replace(/[^a-zA-Z0-9_-]/g, '_');
-}
-
-interface MarkdownViewLike {
-  getViewType?: () => string;
-  file?: TFile | null;
-  save?: () => Promise<void>;
-}
+interface MarkdownViewLike { file?: TFile | null; save?: () => Promise<void>; }
 
 export class ObsidianVaultAdapter implements IVaultAdapter {
   readonly caseInsensitive: boolean;
@@ -75,104 +48,81 @@ export class ObsidianVaultAdapter implements IVaultAdapter {
   private readonly basesDir: string;
   private readonly lastActiveEditByPath = new Map<string, number>();
   private saveIndexTail: Promise<void> = Promise.resolve();
+  private privateDirsReady = false;
+  private lookupCache: { at: number; count: number; nfc: Map<string, TAbstractFile>; folded: Map<string, TAbstractFile> } | null = null;
   private onTempRenameHop?: (oldPath: string, tempPath: string, newPath: string) => void;
 
   constructor(
     private readonly app: App,
-    options: {
-      pluginId?: string;
-      caseInsensitive?: boolean;
-      onTempRenameHop?: (oldPath: string, tempPath: string, newPath: string) => void;
-    } = {}
+    options: { pluginId?: string; caseInsensitive?: boolean; onTempRenameHop?: (o: string, t: string, n: string) => void } = {}
   ) {
-    const pluginId = options.pluginId ?? 'obsidian-trisync';
     const configDir = normalizePath(this.app.vault.configDir || '.obsidian');
-    this.pluginDir = `${configDir}/plugins/${pluginId}`;
+    this.pluginDir = `${configDir}/plugins/${options.pluginId ?? 'obsidian-trisync'}`;
     this.indexPath = `${this.pluginDir}/sync-index.json`;
     this.basesDir = `${this.pluginDir}/bases`;
     this.caseInsensitive = options.caseInsensitive ?? true;
     this.onTempRenameHop = options.onTempRenameHop;
   }
 
-  setTempRenameHopCallback(
-    cb: (oldPath: string, tempPath: string, newPath: string) => void
-  ): void {
+  private key(p: string): string { return this.caseInsensitive ? foldPath(p) : normalizePath(p); }
+  private invalidateLookup(): void { this.lookupCache = null; }
+
+  setTempRenameHopCallback(cb: (oldPath: string, tempPath: string, newPath: string) => void): void {
     this.onTempRenameHop = cb;
   }
 
-  recordActiveEditorEdit(rawPath: string, timestamp: number = Date.now()): void {
-    const key = this.caseInsensitive ? foldPath(rawPath) : normalizePath(rawPath);
-    this.lastActiveEditByPath.set(key, timestamp);
+  recordActiveEditorEdit(rawPath: string, timestamp = Date.now()): void {
+    this.lastActiveEditByPath.set(this.key(rawPath), timestamp);
   }
 
   isActiveEditorFile(rawPath: string): boolean {
-    const activeFile = this.app.workspace.getActiveFile();
-    if (!activeFile) return false;
-    return this.caseInsensitive
-      ? foldPath(activeFile.path) === foldPath(rawPath)
-      : normalizePath(activeFile.path) === normalizePath(rawPath);
+    const active = this.app.workspace.getActiveFile();
+    return Boolean(active && this.key(active.path) === this.key(rawPath));
   }
 
   getLastActiveEditTime(rawPath: string): number {
-    const key = this.caseInsensitive ? foldPath(rawPath) : normalizePath(rawPath);
-    return this.lastActiveEditByPath.get(key) ?? 0;
+    return this.lastActiveEditByPath.get(this.key(rawPath)) ?? 0;
   }
 
-  /**
-   * NFC / NFD / case-folded fallback lookup around `vault.getAbstractFileByPath`.
-   */
+  /** Fast O(1) exact/NFD lookup with short-lived indexed fallback (avoids O(N^2) on large vaults). */
   private resolveAbstractFile(rawPath: string): TAbstractFile | null {
     const nfc = normalizePath(rawPath);
     if (!nfc) return null;
-
     const exact = this.app.vault.getAbstractFileByPath(nfc);
     if (exact) return exact;
-
     const nfd = nfc.normalize('NFD');
     if (nfd !== nfc) {
-      const nfdMatch = this.app.vault.getAbstractFileByPath(nfd);
-      if (nfdMatch) return nfdMatch;
+      const nfdHit = this.app.vault.getAbstractFileByPath(nfd);
+      if (nfdHit) return nfdHit;
     }
-
-    const foldedTarget = foldPath(nfc);
     const all = this.app.vault.getAllLoadedFiles();
-    for (const candidate of all) {
-      const candNfc = normalizePath(candidate.path);
-      if (candNfc === nfc) return candidate;
-      if (this.caseInsensitive && foldPath(candNfc) === foldedTarget) {
-        return candidate;
+    const now = Date.now();
+    if (!this.lookupCache || this.lookupCache.count !== all.length || now - this.lookupCache.at > 250) {
+      const nfcMap = new Map<string, TAbstractFile>();
+      const foldedMap = new Map<string, TAbstractFile>();
+      for (const f of all) {
+        const norm = normalizePath(f.path);
+        nfcMap.set(norm, f);
+        if (this.caseInsensitive) foldedMap.set(foldPath(norm), f);
       }
+      this.lookupCache = { at: now, count: all.length, nfc: nfcMap, folded: foldedMap };
     }
-    return null;
+    return this.lookupCache.nfc.get(nfc) ?? (this.caseInsensitive ? this.lookupCache.folded.get(foldPath(nfc)) ?? null : null);
   }
 
-  /**
-   * Flushes any open dirty MarkdownView for `rawPath` before reading so unsaved
-   * CM6 keystrokes sitting in Obsidian's debounce buffer are never missed.
-   */
   private async flushOpenEditorForPath(rawPath: string): Promise<void> {
-    const targetKey = this.caseInsensitive ? foldPath(rawPath) : normalizePath(rawPath);
-    const leaves = this.app.workspace.getLeavesOfType('markdown');
-    for (const leaf of leaves) {
+    if (!isTextSyncPath(rawPath)) return;
+    const target = this.key(rawPath);
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
       const view = leaf.view as unknown as MarkdownViewLike;
-      if (view && view.file && typeof view.save === 'function') {
-        const viewKey = this.caseInsensitive
-          ? foldPath(view.file.path)
-          : normalizePath(view.file.path);
-        if (viewKey === targetKey) {
-          try {
-            await view.save();
-          } catch {
-            // Best-effort flush; continue reading
-          }
-        }
+      if (view?.file && typeof view.save === 'function' && this.key(view.file.path) === target) {
+        try { await view.save(); } catch { /* best-effort flush */ }
       }
     }
   }
 
   async listFiles(): Promise<VaultFileInfo[]> {
-    const files = this.app.vault.getFiles();
-    return files.map((f) => ({
+    return this.app.vault.getFiles().map((f) => ({
       path: normalizePath(f.path),
       rawPath: f.path,
       mtime: f.stat.mtime,
@@ -183,16 +133,13 @@ export class ObsidianVaultAdapter implements IVaultAdapter {
   async listFolders(): Promise<string[]> {
     const folders: string[] = [];
     for (const f of this.app.vault.getAllLoadedFiles()) {
-      if (isTFolder(f) && f.path && f.path !== '/') {
-        folders.push(normalizePath(f.path));
-      }
+      if (isTFolder(f) && f.path && f.path !== '/') folders.push(normalizePath(f.path));
     }
     return folders;
   }
 
   async exists(rawPath: string): Promise<boolean> {
-    if (this.resolveAbstractFile(rawPath)) return true;
-    return this.app.vault.adapter.exists(normalizePath(rawPath));
+    return Boolean(this.resolveAbstractFile(rawPath)) || this.app.vault.adapter.exists(normalizePath(rawPath));
   }
 
   async findExistingPath(rawPath: string): Promise<string | null> {
@@ -203,104 +150,74 @@ export class ObsidianVaultAdapter implements IVaultAdapter {
   async readBinary(rawPath: string): Promise<Uint8Array> {
     await this.flushOpenEditorForPath(rawPath);
     const abs = this.resolveAbstractFile(rawPath);
-    if (isTFile(abs)) {
-      const buf = await this.app.vault.readBinary(abs);
-      return new Uint8Array(buf);
-    }
-    const buf = await this.app.vault.adapter.readBinary(normalizePath(rawPath));
+    const buf = isTFile(abs)
+      ? await this.app.vault.readBinary(abs)
+      : await this.app.vault.adapter.readBinary(normalizePath(rawPath));
     return new Uint8Array(buf);
   }
 
   async readText(rawPath: string): Promise<string> {
     await this.flushOpenEditorForPath(rawPath);
     const abs = this.resolveAbstractFile(rawPath);
-    if (isTFile(abs)) {
-      return this.app.vault.read(abs);
-    }
-    return this.app.vault.adapter.read(normalizePath(rawPath));
+    return isTFile(abs) ? this.app.vault.read(abs) : this.app.vault.adapter.read(normalizePath(rawPath));
   }
 
   async ensureFolder(folderPath: string): Promise<void> {
     const norm = normalizePath(folderPath);
     if (!norm) return;
-    const parts = norm.split('/');
-    let current = '';
-    for (const part of parts) {
-      current = current ? `${current}/${part}` : part;
-      const existing = this.resolveAbstractFile(current);
-      if (!existing) {
-        try {
-          await this.app.vault.createFolder(current);
-        } catch {
-          // Folder may already exist on disk
-        }
+    let cur = '';
+    for (const part of norm.split('/')) {
+      cur = cur ? `${cur}/${part}` : part;
+      if (!this.resolveAbstractFile(cur)) {
+        try { await this.app.vault.createFolder(cur); this.invalidateLookup(); } catch { /* exists */ }
       }
     }
   }
 
-  async writeBinary(rawPath: string, data: Uint8Array): Promise<void> {
+  private async prepareWrite(rawPath: string): Promise<{ norm: string; abs: TAbstractFile | null }> {
     const norm = normalizePath(rawPath);
     const parent = dirname(norm);
-    if (parent) {
-      await this.ensureFolder(parent);
-    }
+    if (parent) await this.ensureFolder(parent);
+    return { norm, abs: this.resolveAbstractFile(norm) };
+  }
+
+  async writeBinary(rawPath: string, data: Uint8Array): Promise<void> {
+    const { norm, abs } = await this.prepareWrite(rawPath);
     const exactBuf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-    const abs = this.resolveAbstractFile(norm);
-    if (isTFile(abs)) {
-      await this.app.vault.modifyBinary(abs, exactBuf);
-    } else {
-      await this.app.vault.createBinary(norm, exactBuf);
-    }
+    if (isTFile(abs)) await this.app.vault.modifyBinary(abs, exactBuf);
+    else { await this.app.vault.createBinary(norm, exactBuf); this.invalidateLookup(); }
   }
 
   async writeText(rawPath: string, content: string): Promise<void> {
-    const norm = normalizePath(rawPath);
-    const parent = dirname(norm);
-    if (parent) {
-      await this.ensureFolder(parent);
-    }
-    const abs = this.resolveAbstractFile(norm);
-    if (isTFile(abs)) {
-      // Use `vault.process` to preserve open CM6 editor cursor & scroll position!
-      await this.app.vault.process(abs, () => content);
-    } else {
-      await this.app.vault.create(norm, content);
-    }
+    const { norm, abs } = await this.prepareWrite(rawPath);
+    if (isTFile(abs)) await this.app.vault.process(abs, () => content);
+    else { await this.app.vault.create(norm, content); this.invalidateLookup(); }
   }
 
   async trashFile(rawPath: string): Promise<void> {
     const abs = this.resolveAbstractFile(rawPath);
-    if (abs) {
-      // Strictly use Obsidian `.trash/` (`system = false`) for iOS/Android compatibility!
-      await this.app.vault.trash(abs, false);
-    }
+    if (abs) { await this.app.vault.trash(abs, false); this.invalidateLookup(); }
   }
 
   async renamePath(rawOldPath: string, rawNewPath: string): Promise<void> {
     const oldNorm = normalizePath(rawOldPath);
     const newNorm = normalizePath(rawNewPath);
     if (oldNorm === newNorm) return;
-
     const abs = this.resolveAbstractFile(oldNorm);
     if (!abs) return;
-
     const newParent = dirname(newNorm);
-    if (newParent) {
-      await this.ensureFolder(newParent);
-    }
-
+    if (newParent) await this.ensureFolder(newParent);
     try {
       await this.app.vault.rename(abs, newNorm);
+      this.invalidateLookup();
     } catch (err) {
-      // On case-insensitive APFS/Windows, direct case-only renames (`todo.md` -> `Todo.md`)
-      // can throw EEXIST. Fall back to a 2-step echo-suppressed temporary rename hop.
       if (foldPath(oldNorm) === foldPath(newNorm)) {
-        const shortId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-        const tempPath = `${newNorm}.trisync-case-${shortId}`;
+        const tempPath = `${newNorm}.trisync-case-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
         this.onTempRenameHop?.(oldNorm, tempPath, newNorm);
         await this.app.vault.rename(abs, tempPath);
-        const tempAbs = this.resolveAbstractFile(tempPath) ?? abs;
-        await this.app.vault.rename(tempAbs, newNorm);
+        this.invalidateLookup();
+        await this.app.vault.rename(this.resolveAbstractFile(tempPath) ?? abs, newNorm);
+        this.invalidateLookup();
         return;
       }
       throw err;
@@ -310,59 +227,42 @@ export class ObsidianVaultAdapter implements IVaultAdapter {
   async removeEmptyFolder(folderPath: string): Promise<void> {
     const abs = this.resolveAbstractFile(folderPath);
     if (isTFolder(abs) && abs.children.length === 0) {
-      try {
-        await this.app.vault.trash(abs, false);
-      } catch {
-        // Best-effort cleanup
-      }
+      try { await this.app.vault.trash(abs, false); this.invalidateLookup(); } catch { /* best-effort */ }
     }
   }
 
   private async ensurePrivateDirs(): Promise<void> {
+    if (this.privateDirsReady) return;
     const adapter = this.app.vault.adapter;
-    if (!(await adapter.exists(this.pluginDir))) {
-      await adapter.mkdir(this.pluginDir);
-    }
-    if (!(await adapter.exists(this.basesDir))) {
-      await adapter.mkdir(this.basesDir);
-    }
+    if (!(await adapter.exists(this.pluginDir))) await adapter.mkdir(this.pluginDir);
+    if (!(await adapter.exists(this.basesDir))) await adapter.mkdir(this.basesDir);
+    this.privateDirsReady = true;
   }
 
   async loadIndex(): Promise<SyncIndex> {
     const adapter = this.app.vault.adapter;
     try {
       if (await adapter.exists(this.indexPath)) {
-        const raw = await adapter.read(this.indexPath);
-        const parsed = JSON.parse(raw) as Partial<SyncIndex>;
+        const p = JSON.parse(await adapter.read(this.indexPath)) as Partial<SyncIndex>;
         return {
-          ...createEmptySyncIndex(parsed.vaultRootFolderId ?? null),
-          ...parsed,
-          folderMap: parsed.folderMap ?? {},
-          files: parsed.files ?? {},
-          pendingOps: Array.isArray(parsed.pendingOps) ? parsed.pendingOps : [],
-          dirtyRenames: Array.isArray(parsed.dirtyRenames) ? parsed.dirtyRenames : [],
-          lastSeenSignalSeq:
-            typeof parsed.lastSeenSignalSeq === 'number' ? parsed.lastSeenSignalSeq : 0,
-          lastSeenPulseId:
-            typeof parsed.lastSeenPulseId === 'string' ? parsed.lastSeenPulseId : undefined,
+          ...createEmptySyncIndex(p.vaultRootFolderId ?? null),
+          ...p,
+          folderMap: p.folderMap ?? {},
+          files: p.files ?? {},
+          pendingOps: Array.isArray(p.pendingOps) ? p.pendingOps : [],
+          dirtyRenames: Array.isArray(p.dirtyRenames) ? p.dirtyRenames : [],
+          lastSeenSignalSeq: typeof p.lastSeenSignalSeq === 'number' ? p.lastSeenSignalSeq : 0,
+          lastSeenPulseId: typeof p.lastSeenPulseId === 'string' ? p.lastSeenPulseId : undefined,
         };
       }
-    } catch {
-      // Corrupted index -> start fresh index safely
-    }
+    } catch { /* corrupted index -> start fresh */ }
     return createEmptySyncIndex();
   }
 
-  /**
-   * Serializes `sync-index.json` writes through a single-flight queue so concurrent
-   * `TaskPool(6)` workers never produce interleaved partial JSON writes.
-   */
   async saveIndex(index: SyncIndex): Promise<void> {
-    const serialized = JSON.stringify(index, null, 2);
+    const serialized = JSON.stringify(index);
     const next = this.saveIndexTail
-      .catch(() => {
-        // Recover queue after prior error
-      })
+      .catch(() => {})
       .then(async () => {
         await this.ensurePrivateDirs();
         await this.app.vault.adapter.write(this.indexPath, serialized);
@@ -371,47 +271,20 @@ export class ObsidianVaultAdapter implements IVaultAdapter {
     await next;
   }
 
-  private basePath(driveId: string): string {
-    return `${this.basesDir}/${sanitizeBaseId(driveId)}.txt`;
+  private baseFilePath(driveId: string, prev: boolean): string {
+    return `${this.basesDir}/${sanitizeBaseId(driveId)}${prev ? '.prev' : ''}.txt`;
   }
 
-  private prevBasePath(driveId: string): string {
-    return `${this.basesDir}/${sanitizeBaseId(driveId)}.prev.txt`;
+  private async readBaseFile(id: string, prev: boolean): Promise<string | null> {
+    const p = this.baseFilePath(id, prev);
+    return (await this.app.vault.adapter.exists(p)) ? this.app.vault.adapter.read(p) : null;
   }
-
-  async readBase(driveId: string): Promise<string | null> {
-    const p = this.basePath(driveId);
-    if (!(await this.app.vault.adapter.exists(p))) return null;
-    return this.app.vault.adapter.read(p);
-  }
-
-  async writeBase(driveId: string, content: string): Promise<void> {
-    await this.ensurePrivateDirs();
-    await this.app.vault.adapter.write(this.basePath(driveId), content);
-  }
-
-  async deleteBase(driveId: string): Promise<void> {
-    const p = this.basePath(driveId);
-    if (await this.app.vault.adapter.exists(p)) {
-      await this.app.vault.adapter.remove(p);
-    }
-  }
-
-  async readPrevBase(driveId: string): Promise<string | null> {
-    const p = this.prevBasePath(driveId);
-    if (!(await this.app.vault.adapter.exists(p))) return null;
-    return this.app.vault.adapter.read(p);
-  }
-
-  async writePrevBase(driveId: string, content: string): Promise<void> {
-    await this.ensurePrivateDirs();
-    await this.app.vault.adapter.write(this.prevBasePath(driveId), content);
-  }
-
-  async deletePrevBase(driveId: string): Promise<void> {
-    const p = this.prevBasePath(driveId);
-    if (await this.app.vault.adapter.exists(p)) {
-      await this.app.vault.adapter.remove(p);
-    }
-  }
+  private async writeBaseFile(id: string, c: string, prev: boolean): Promise<void> { await this.ensurePrivateDirs(); await this.app.vault.adapter.write(this.baseFilePath(id, prev), c); }
+  private async deleteBaseFile(id: string, prev: boolean): Promise<void> { const p = this.baseFilePath(id, prev); if (await this.app.vault.adapter.exists(p)) await this.app.vault.adapter.remove(p); }
+  readBase = (id: string) => this.readBaseFile(id, false);
+  writeBase = (id: string, c: string) => this.writeBaseFile(id, c, false);
+  deleteBase = (id: string) => this.deleteBaseFile(id, false);
+  readPrevBase = (id: string) => this.readBaseFile(id, true);
+  writePrevBase = (id: string, c: string) => this.writeBaseFile(id, c, true);
+  deletePrevBase = (id: string) => this.deleteBaseFile(id, true);
 }

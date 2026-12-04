@@ -1883,4 +1883,33 @@ describe('3-Device Chaos & Race Simulator (MacBook + iPhone + Android)', () => {
     expect(mac.vault.getTrashedPaths()).toEqual([]);
     mac2.dispose();
   });
+
+  it('22. fullReconcile O(1) stat fast-path skips disk reads & MD5 on unchanged files while catching edits', async () => {
+    const { mac, iphone, settleAll } = await createTriDeviceCluster();
+
+    for (let i = 0; i < 20; i++) {
+      mac.vault.userWriteText(`Bulk/Note-${i}.md`, `Content for note ${i}\n`);
+    }
+    await mac.engine.fullReconcile();
+    await settleAll();
+
+    // Spy on readBinary during a repeat fullReconcile with ZERO local/remote changes
+    let reads = 0;
+    const origRead = mac.vault.readBinary.bind(mac.vault);
+    mac.vault.readBinary = async (p: string) => {
+      reads++;
+      return origRead(p);
+    };
+
+    await mac.engine.fullReconcile();
+    expect(reads).toBe(0); // O(1) stat fast-path: zero disk reads & zero MD5 hashes!
+
+    // Mutating 1 file bumps mtime -> fullReconcile reads ONLY that 1 changed file and syncs it
+    mac.vault.userWriteText('Bulk/Note-7.md', 'Updated note 7\n');
+    await mac.engine.fullReconcile();
+    expect(reads).toBe(1);
+
+    await iphone.engine.runDeltaSync();
+    expect(await iphone.vault.readText('Bulk/Note-7.md')).toBe('Updated note 7\n');
+  });
 });
