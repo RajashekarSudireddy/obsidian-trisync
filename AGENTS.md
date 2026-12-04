@@ -12,7 +12,7 @@ Run these commands from the repository root (`obsidian-trisync/`) after code cha
 - **Watch build (local dev):** `npm run dev` (`node esbuild.config.mjs`)
 - **Local vault deploy:** `npm run dev:install` (`node scripts/deploy-local.mjs`, reads `OBSIDIAN_VAULT_PATH` from `.env.local` or CLI arg)
 - **One-command cloud setup:** `npm run setup` (`node scripts/setup.mjs`, auto-provisions GCP + Firebase via CLIs or guided mode and outputs a 1-paste `TRISYNC_SETUP:` token)
-- **Automated release:** `npm run release -- <patch|minor|major|X.Y.Z> [--dry-run] [--no-push]` (`node scripts/release.mjs`)
+- **Automated release (CI or local):** Pushing code changes (`src/**`, `styles.css`, `package*.json`, `esbuild.config.mjs`) to `release/prd` automatically runs typecheck, tests, build, patch bump, tag, and BRAT GitHub Release via [`.github/workflows/release.yml`](.github/workflows/release.yml) (plus a manual `workflow_dispatch` button for `patch`/`minor`/`major`, or local `npm run release -- <patch|minor|major|X.Y.Z> [--dry-run] [--no-push]`).
 
 `main.js` is a generated, gitignored bundle (listed in [`.gitignore`](.gitignore)) built by [`esbuild.config.mjs`](esbuild.config.mjs) and published by [`.github/workflows/release.yml`](.github/workflows/release.yml) on Git tag push alongside [`manifest.json`](manifest.json) and [`styles.css`](styles.css). Never hand-edit `main.js`.
 

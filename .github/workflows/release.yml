@@ -2,39 +2,101 @@ name: Release Obsidian Plugin
 
 on:
   push:
+    branches:
+      - release/prd
     tags:
       - '*'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump to release to BRAT'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-obsidian-plugin
+  cancel-in-progress: false
+
 jobs:
   build-and-release:
+    if: >-
+      github.event_name != 'push' ||
+      startsWith(github.ref, 'refs/tags/') ||
+      (!startsWith(github.event.head_commit.message, 'Release v') &&
+       !contains(github.event.head_commit.message, '[skip ci]'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check if branch push touched plugin runtime code
+        id: check_scope
+        if: "github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')"
+        run: |
+          BASE="${{ github.event.before }}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$BASE" "${{ github.sha }}" -- src/ styles.css esbuild.config.mjs package.json package-lock.json)
+          if [ -n "$CHANGED" ]; then
+            echo "Plugin runtime files changed:"
+            echo "$CHANGED"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docs/tooling-only push — skipping BRAT release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Node.js
+        if: steps.check_scope.outputs.should_release != 'false'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
+        if: steps.check_scope.outputs.should_release != 'false'
         run: npm ci
 
-      - name: Typecheck & Test
-        run: npm run typecheck && npm test
+      - name: Auto-bump, verify, build, commit & tag
+        if: "steps.check_scope.outputs.should_release != 'false' && !startsWith(github.ref, 'refs/tags/')"
+        id: auto_release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BUMP="${{ inputs.bump || 'patch' }}"
+          node scripts/release.mjs "$BUMP" --no-push
+          TAG=$(node -p "require('./manifest.json').version")
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          git push origin "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Build plugin
-        run: npm run build
+      - name: Verify & build (manual tag push)
+        if: "startsWith(github.ref, 'refs/tags/')"
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release (BRAT)
+        if: steps.check_scope.outputs.should_release != 'false'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
+          tag_name: ${{ steps.auto_release.outputs.tag || github.ref_name }}
+          name: ${{ steps.auto_release.outputs.tag || github.ref_name }}
+          generate_release_notes: true
           files: |
             main.js
             manifest.json
